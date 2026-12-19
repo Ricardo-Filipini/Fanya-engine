@@ -7,12 +7,16 @@ import {
   Eye,
   Gamepad2,
   Hammer,
+  Keyboard,
   Layers,
   Loader2,
+  Maximize2,
+  Minimize2,
   MoreHorizontal,
   Repeat,
   RotateCcw,
   Settings,
+  Smartphone,
   Sparkles,
   Swords,
   Timer,
@@ -29,6 +33,7 @@ import type { EngineMode } from '../core/SignalBus';
 import type { EngineHudState } from '../engine/GameEngine';
 import { attachPopoverAnchorFallback, formatCountdown } from './dialogUtils';
 import { AbilityIcon, ELEMENT_UI, ZONE_LABEL } from './icons';
+import { WorldRadar } from './WorldRadar';
 
 export interface ToastItem {
   id: string;
@@ -52,6 +57,8 @@ export interface GameplayHudProps {
   onOpenHarness: () => void;
   onToggleTelemetry: () => void;
   onOpenSettings: () => void;
+  onOpenControlsSettings: () => void;
+  onTeleportLandmark: (x: number, y: number, z: number, label: string) => void;
   onToggleMute: () => void;
   onRollback: () => void;
   onOpenTrace: () => void;
@@ -81,6 +88,8 @@ export function GameplayHud({
   onOpenHarness,
   onToggleTelemetry,
   onOpenSettings,
+  onOpenControlsSettings,
+  onTeleportLandmark,
   onToggleMute,
   onRollback,
   onOpenTrace,
@@ -105,15 +114,33 @@ export function GameplayHud({
   const joyBaseRef = useRef<HTMLDivElement | null>(null);
   const joyPointerIdRef = useRef<number | null>(null);
   const [joyKnob, setJoyKnob] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(
+    () => typeof document !== 'undefined' && Boolean(document.fullscreenElement),
+  );
 
   useEffect(() => {
     const clean1 = attachPopoverAnchorFallback(worldPopRef.current, worldBtnRef.current, false);
     const clean2 = attachPopoverAnchorFallback(morePopRef.current, moreBtnRef.current, true);
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
     return () => {
       clean1();
       clean2();
+      document.removeEventListener('fullscreenchange', onFsChange);
     };
   }, []);
+
+  const handleToggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen?.();
+      } else {
+        await document.documentElement.requestFullscreen?.();
+      }
+    } catch {
+      // Gracefully ignore when browser blocks fullscreen or Safari lacks support
+    }
+  };
 
   const hidePopover = (ref: React.RefObject<HTMLDivElement | null>) => {
     const el = ref.current as (HTMLDivElement & { hidePopover?: () => void }) | null;
@@ -185,8 +212,15 @@ export function GameplayHud({
     return 'IA';
   })();
 
+  const inputMode = hud.activeInputDevice;
+  const gamepadSlotBadges = ['RT', 'LB', 'RB', 'B'];
+  const inputLabel = inputMode === 'gamepad' ? 'Controle' : inputMode === 'touch' ? 'Touch' : 'Teclado';
+
   return (
-    <div className={`fanya-hud-layer${aiExpanded ? ' ai-expanded-open' : ''}`}>
+    <div
+      className={`fanya-hud-layer${aiExpanded ? ' ai-expanded-open' : ''}`}
+      data-input-mode={inputMode}
+    >
       {/* Compact single-row Top Bar (<= 50px) */}
       <header className="topbar" aria-label="Barra principal">
         <div className="topbar-group">
@@ -346,6 +380,24 @@ export function GameplayHud({
         <div className="topbar-group">
           <button
             type="button"
+            className="input-mode-pill"
+            onClick={onOpenControlsSettings}
+            title={`Modo de controle ativo: ${inputLabel}${hud.gamepadConnected ? ` (${hud.gamepadName ?? 'Gamepad'})` : ''} — clique para configurar`}
+            aria-label={`Configurar controles (ativo: ${inputLabel})`}
+          >
+            {inputMode === 'gamepad' ? (
+              <Gamepad2 size={13} aria-hidden="true" />
+            ) : inputMode === 'touch' ? (
+              <Smartphone size={13} aria-hidden="true" />
+            ) : (
+              <Keyboard size={13} aria-hidden="true" />
+            )}
+            <span className="topbar-desktop-only">{inputLabel}</span>
+            {hud.gamepadConnected && <span className="status-led status-led-on" aria-hidden="true" />}
+          </button>
+
+          <button
+            type="button"
             className="btn btn-sm topbar-desktop-only"
             onClick={onOpenSettings}
             title="Multiplayer"
@@ -393,6 +445,16 @@ export function GameplayHud({
             title={hud.muted ? 'Ativar som' : 'Mudo'}
           >
             {hud.muted ? <VolumeX size={15} aria-hidden="true" /> : <Volume2 size={15} aria-hidden="true" />}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-icon btn-ghost topbar-desktop-only"
+            onClick={() => void handleToggleFullscreen()}
+            aria-label={isFullscreen ? 'Sair de tela cheia' : 'Ativar tela cheia'}
+            title={isFullscreen ? 'Sair de tela cheia' : 'Tela cheia'}
+          >
+            {isFullscreen ? <Minimize2 size={15} aria-hidden="true" /> : <Maximize2 size={15} aria-hidden="true" />}
           </button>
 
           <button
@@ -466,6 +528,32 @@ export function GameplayHud({
               className="popover-item"
               onClick={() => {
                 hidePopover(morePopRef);
+                onOpenControlsSettings();
+              }}
+            >
+              <span className="popover-item-left">
+                <Gamepad2 size={14} aria-hidden="true" />
+                Controles ({inputLabel})
+              </span>
+            </button>
+            <button
+              type="button"
+              className="popover-item"
+              onClick={() => {
+                hidePopover(morePopRef);
+                void handleToggleFullscreen();
+              }}
+            >
+              <span className="popover-item-left">
+                {isFullscreen ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
+                {isFullscreen ? 'Sair de Tela Cheia' : 'Tela Cheia'}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="popover-item"
+              onClick={() => {
+                hidePopover(morePopRef);
                 onToggleMute();
               }}
             >
@@ -519,6 +607,11 @@ export function GameplayHud({
             Voltar ao Jogo
           </button>
         </div>
+      )}
+
+      {/* Tactical Circular World Radar + Fast Travel (hidden while Telemetry panel is open) */}
+      {hud.mode === 'play' && !telemetryOpen && (
+        <WorldRadar radar={hud.radar} onTeleportLandmark={onTeleportLandmark} />
       )}
 
       {/* Bottom Gameplay Dock */}
@@ -586,11 +679,12 @@ export function GameplayHud({
                   type="button"
                   className="btn btn-sm"
                   onClick={onPossessNext}
-                  title="Assumir controle de outro Player [Tab]"
+                  title="Assumir controle de outro Player [Tab / SELECT]"
                 >
                   <Repeat size={12} aria-hidden="true" />
                   <span>Possuir</span>
-                  <kbd className="kbd-badge">Tab</kbd>
+                  {inputMode === 'gamepad' && <span className="gamepad-badge">SELECT</span>}
+                  {inputMode === 'keyboard' && <kbd className="kbd-badge">Tab</kbd>}
                 </button>
               </div>
             </section>
@@ -599,13 +693,15 @@ export function GameplayHud({
             <div className="bottom-center-stack">
               {hud.mountedName ? (
                 <button type="button" className="mount-prompt" onClick={onToggleMount}>
-                  <kbd className="kbd-badge">E</kbd>
+                  {inputMode === 'gamepad' && <span className="gamepad-badge">Y</span>}
+                  {inputMode === 'keyboard' && <kbd className="kbd-badge">E</kbd>}
                   <span>Desmontar de {hud.mountedName}</span>
                 </button>
               ) : hud.nearbyMountable ? (
                 <button type="button" className="mount-prompt" onClick={onToggleMount}>
                   <Car size={14} aria-hidden="true" />
-                  <kbd className="kbd-badge">E</kbd>
+                  {inputMode === 'gamepad' && <span className="gamepad-badge">Y</span>}
+                  {inputMode === 'keyboard' && <kbd className="kbd-badge">E</kbd>}
                   <span>
                     {hud.nearbyMountable.kind === 'vehicle' ? 'Embarcar' : 'Montar'} em {hud.nearbyMountable.name}
                   </span>
@@ -630,9 +726,14 @@ export function GameplayHud({
                     disabled={onCd}
                     onClick={() => onTriggerAbility(hud.abilities.findIndex((a) => a.id === slot.id))}
                     title={`${slot.name} (${elMeta.label} • ${slot.energyCost} energia)`}
-                    aria-label={`${slot.name}, tecla ${idx + 1}${onCd ? `, recarga ${slot.cooldown.toFixed(1)}s` : ''}`}
+                    aria-label={`${slot.name}${inputMode === 'keyboard' ? `, tecla ${idx + 1}` : inputMode === 'gamepad' ? `, botão ${gamepadSlotBadges[idx]}` : ''}${onCd ? `, recarga ${slot.cooldown.toFixed(1)}s` : ''}`}
                   >
-                    <span className="ability-slot-key">{idx + 1}</span>
+                    {inputMode === 'gamepad' && (
+                      <span className="ability-slot-key gamepad-slot-key">{gamepadSlotBadges[idx]}</span>
+                    )}
+                    {inputMode === 'keyboard' && (
+                      <span className="ability-slot-key">{idx + 1}</span>
+                    )}
                     <span className="ability-slot-dot" aria-hidden="true" />
                     <AbilityIcon icon={slot.icon} size={18} />
                     <span className="ability-slot-label">{slot.name.split(' ')[0]}</span>
@@ -658,11 +759,12 @@ export function GameplayHud({
                 title={
                   craftSlot
                     ? `${craftSlot.name}${craftSlot.canCraft ? ' (Pronto para forjar!)' : ' (Colete materiais)'}`
-                    : 'Forjar [C]'
+                    : 'Forjar [C / ↓]'
                 }
-                aria-label="Forjar item [C]"
+                aria-label="Forjar item"
               >
-                <span className="ability-slot-key">C</span>
+                {inputMode === 'gamepad' && <span className="ability-slot-key gamepad-slot-key">↓</span>}
+                {inputMode === 'keyboard' && <span className="ability-slot-key">C</span>}
                 <Hammer size={18} aria-hidden="true" />
                 <span className="ability-slot-label">{craftSlot?.canCraft ? 'Forjar!' : 'Forja'}</span>
               </button>

@@ -1,3 +1,5 @@
+import type { InputDeviceMode, InputPreference } from '../core/SignalBus';
+
 export interface InputStateSnapshot {
   moveX: number;
   moveZ: number;
@@ -8,10 +10,29 @@ export interface InputStateSnapshot {
   cameraDeltaYaw: number;
   cameraDeltaPitch: number;
   wheelDelta: number;
+  rawRightX: number;
+  rawRightY: number;
+  ltValue: number;
+  rtValue: number;
+}
+
+export interface GamepadInfo {
+  connected: boolean;
+  name: string | null;
+  count: number;
+  pressedButtons: number[];
+}
+
+export interface InputDeviceInfo {
+  active: InputDeviceMode;
+  preference: InputPreference;
+  gamepadName: string | null;
+  gamepadCount: number;
 }
 
 export interface InputActionCallbacks {
   isGameplayActive?: () => boolean;
+  isStudioActive?: () => boolean;
   onAttack?: () => void;
   onAbilitySlot?: (slotIndex: number) => void;
   onDashSpecial?: () => void;
@@ -19,6 +40,32 @@ export interface InputActionCallbacks {
   onPossessNext?: () => void;
   onCraft?: () => void;
   onObserverToggle?: () => void;
+  onCameraReset?: () => void;
+  onMenuToggle?: () => void;
+  onToggleAiBar?: () => void;
+  onToggleTelemetry?: () => void;
+  onInputDeviceChange?: (info: InputDeviceInfo) => void;
+}
+
+interface HapticActuatorLike {
+  playEffect?: (type: string, params: Record<string, number>) => Promise<unknown>;
+}
+
+const STICK_DEADZONE = 0.16;
+const DETECT_STICK_THRESHOLD = 0.22;
+const TRIGGER_BUTTON_THRESHOLD = 0.35;
+const LT_BOOST_THRESHOLD = 0.25;
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Number.isFinite(v) ? v : 0));
+}
+
+function applyRadialDeadzone(rawX: number, rawY: number, deadzone = STICK_DEADZONE): [number, number] {
+  const mag = Math.hypot(rawX, rawY);
+  if (mag <= deadzone) return [0, 0];
+  const scaled = Math.min(1, (mag - deadzone) / (1 - deadzone));
+  const curved = scaled * (0.65 + 0.35 * scaled);
+  return [(rawX / mag) * curved, (rawY / mag) * curved];
 }
 
 function isEditableOrInteractive(target: EventTarget | null): { editable: boolean; interactive: boolean } {
@@ -34,9 +81,33 @@ function isEditableOrInteractive(target: EventTarget | null): { editable: boolea
   return { editable, interactive };
 }
 
+function queryConnectedGamepad(): { gp: Gamepad | null; count: number } {
+  if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
+    return { gp: null, count: 0 };
+  }
+  try {
+    const pads = Array.from(navigator.getGamepads()).filter((p): p is Gamepad => p !== null && p.connected);
+    if (pads.length === 0) return { gp: null, count: 0 };
+    const standard = pads.find((p) => p.mapping === 'standard');
+    return { gp: standard ?? pads[0], count: pads.length };
+  } catch {
+    return { gp: null, count: 0 };
+  }
+}
+
+function detectBootDevice(): InputDeviceMode {
+  if (queryConnectedGamepad().gp) return 'gamepad';
+  if (typeof window !== 'undefined') {
+    const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    const touchPoints = typeof navigator !== 'undefined' ? navigator.maxTouchPoints ?? 0 : 0;
+    if (coarse || touchPoints > 0) return 'touch';
+  }
+  return 'keyboard';
+}
+
 /**
- * Unified keyboard, mouse orbit/zoom, and mobile virtual touch input manager.
- * Ignores keyboard shortcuts while typing inside form inputs or contenteditable regions.
+ * Unified adaptive input manager supporting Keyboard/Mouse, Gamepad/Anbernic/Steam Deck,
+ * and Mobile Touch with smart auto-detection, deadzone response curves, and haptic rumble.
  */
 export class InputMap {
   private keys = new Set<string>();
@@ -56,9 +127,20 @@ export class InputMap {
   private attachedEl: HTMLElement | null = null;
   private callbacks: InputActionCallbacks;
 
+  private preference: InputPreference = 'auto';
+  private detectedDevice: InputDeviceMode;
+  private rumbleEnabled = true;
+  private prevButtons: boolean[] = [];
+  private pressedButtons: number[] = [];
+  private lastEmittedKey = '';
+  private lastGamepadName: string | null = null;
+  private lastGamepadCount = 0;
+
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     const { editable, interactive } = isEditableOrInteractive(e.target);
     if (editable) return;
+    this.noteDeviceActivity('keyboard');
+
     if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return;
     const gameplayActive = this.callbacks.isGameplayActive ? this.callbacks.isGameplayActive() : true;
     const code = e.code;
@@ -114,6 +196,9 @@ export class InputMap {
       case 'KeyV':
         this.callbacks.onObserverToggle?.();
         break;
+      case 'KeyR':
+        this.callbacks.onCameraReset?.();
+        break;
     }
   };
 
@@ -123,16 +208,43 @@ export class InputMap {
 
   private readonly handleBlur = (): void => {
     this.keys.clear();
-    this.touchMoveX = 0;
-    this.touchMoveZ = 0;
-    this.touchJump = false;
-    this.touchBoost = false;
-    this.touchAttack = false;
-    this.dragging = false;
-    this.pointerDown = false;
+    this.resetTransientStates();
+  };
+
+  private readonly handleGlobalPointerDetect = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') {
+      this.noteDeviceActivity('touch');
+    } else if (e.pointerType === 'mouse') {
+      this.noteDeviceActivity('keyboard');
+    }
+  };
+
+  private readonly handleGamepadConnected = (): void => {
+    const { gp, count } = queryConnectedGamepad();
+    this.lastGamepadName = gp?.id ?? null;
+    this.lastGamepadCount = count;
+    if (gp) this.detectedDevice = 'gamepad';
+    this.emitDeviceChangeIfNeeded();
+  };
+
+  private readonly handleGamepadDisconnected = (): void => {
+    this.prevButtons = [];
+    this.pressedButtons = [];
+    const { gp, count } = queryConnectedGamepad();
+    this.lastGamepadName = gp?.id ?? null;
+    this.lastGamepadCount = count;
+    if (!gp && this.detectedDevice === 'gamepad') {
+      this.detectedDevice = detectBootDevice();
+    }
+    this.emitDeviceChangeIfNeeded();
   };
 
   private readonly handlePointerDown = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') {
+      this.noteDeviceActivity('touch');
+    } else if (e.pointerType === 'mouse') {
+      this.noteDeviceActivity('keyboard');
+    }
     if (e.button !== 0 && e.button !== 2) return;
     this.pointerDown = true;
     this.dragging = e.button === 2;
@@ -152,11 +264,12 @@ export class InputMap {
       this.dragging = true;
     }
     this.cameraDeltaYaw -= dx * 0.0065;
-    this.cameraDeltaPitch = Math.max(-0.5, Math.min(0.5, this.cameraDeltaPitch + dy * 0.0052));
+    this.cameraDeltaPitch = clamp(this.cameraDeltaPitch + dy * 0.0052, -0.5, 0.5);
   };
 
   private readonly handlePointerUp = (e: PointerEvent): void => {
-    if (e.button === 0 && !this.dragging && this.pointerDown) {
+    const gameplayActive = this.callbacks.isGameplayActive ? this.callbacks.isGameplayActive() : true;
+    if (gameplayActive && e.button === 0 && !this.dragging && this.pointerDown) {
       this.callbacks.onAttack?.();
     }
     this.pointerDown = false;
@@ -175,10 +288,103 @@ export class InputMap {
 
   constructor(callbacks: InputActionCallbacks = {}) {
     this.callbacks = callbacks;
+    this.detectedDevice = detectBootDevice();
+    const { gp, count } = queryConnectedGamepad();
+    this.lastGamepadName = gp?.id ?? null;
+    this.lastGamepadCount = count;
+  }
+
+  private resetTransientStates(): void {
+    this.touchMoveX = 0;
+    this.touchMoveZ = 0;
+    this.touchJump = false;
+    this.touchBoost = false;
+    this.touchAttack = false;
+    this.dragging = false;
+    this.pointerDown = false;
+    this.prevButtons = [];
+    this.pressedButtons = [];
+  }
+
+  private noteDeviceActivity(device: InputDeviceMode): void {
+    if (this.detectedDevice !== device) {
+      this.detectedDevice = device;
+      this.emitDeviceChangeIfNeeded();
+    }
+  }
+
+  private emitDeviceChangeIfNeeded(): void {
+    const active = this.getActiveDevice();
+    const key = `${active}|${this.preference}|${this.lastGamepadName ?? ''}|${this.lastGamepadCount}`;
+    if (key === this.lastEmittedKey) return;
+    this.lastEmittedKey = key;
+    this.callbacks.onInputDeviceChange?.({
+      active,
+      preference: this.preference,
+      gamepadName: this.lastGamepadName,
+      gamepadCount: this.lastGamepadCount,
+    });
   }
 
   setCallbacks(callbacks: InputActionCallbacks): void {
     this.callbacks = callbacks;
+    this.emitDeviceChangeIfNeeded();
+  }
+
+  setPreference(pref: InputPreference): void {
+    this.preference = pref;
+    this.emitDeviceChangeIfNeeded();
+  }
+
+  getPreference(): InputPreference {
+    return this.preference;
+  }
+
+  getActiveDevice(): InputDeviceMode {
+    return this.preference === 'auto' ? this.detectedDevice : this.preference;
+  }
+
+  setRumbleEnabled(enabled: boolean): void {
+    this.rumbleEnabled = enabled;
+  }
+
+  isRumbleEnabled(): boolean {
+    return this.rumbleEnabled;
+  }
+
+  getGamepadInfo(): GamepadInfo {
+    const { gp, count } = queryConnectedGamepad();
+    return {
+      connected: gp !== null,
+      name: gp?.id ?? null,
+      count,
+      pressedButtons: [...this.pressedButtons],
+    };
+  }
+
+  /** Safely triggers dual-rumble haptic feedback when a supported gamepad is connected. */
+  rumble(intensity = 0.5, durationMs = 100): void {
+    if (!this.rumbleEnabled) return;
+    const { gp } = queryConnectedGamepad();
+    if (!gp) return;
+    const actuator = (gp as { vibrationActuator?: HapticActuatorLike }).vibrationActuator;
+    const play = actuator?.playEffect;
+    if (typeof play !== 'function') return;
+    try {
+      const strong = clamp(intensity, 0, 1);
+      const duration = Math.max(20, Math.min(800, Math.round(durationMs)));
+      const res = play.call(actuator, 'dual-rumble', {
+        startDelay: 0,
+        duration,
+        weakMagnitude: strong * 0.7,
+        strongMagnitude: strong,
+      });
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => {});
+      }
+    } catch {
+      // Ignore browsers/controllers that expose vibrationActuator without support
+    }
   }
 
   attach(targetEl: HTMLElement): void {
@@ -188,6 +394,9 @@ export class InputMap {
       window.addEventListener('keydown', this.handleKeyDown, { passive: false });
       window.addEventListener('keyup', this.handleKeyUp);
       window.addEventListener('blur', this.handleBlur);
+      window.addEventListener('pointerdown', this.handleGlobalPointerDetect, { passive: true });
+      window.addEventListener('gamepadconnected', this.handleGamepadConnected);
+      window.addEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
     }
     targetEl.addEventListener('pointerdown', this.handlePointerDown);
     targetEl.addEventListener('pointermove', this.handlePointerMove);
@@ -202,6 +411,9 @@ export class InputMap {
       window.removeEventListener('keydown', this.handleKeyDown);
       window.removeEventListener('keyup', this.handleKeyUp);
       window.removeEventListener('blur', this.handleBlur);
+      window.removeEventListener('pointerdown', this.handleGlobalPointerDetect);
+      window.removeEventListener('gamepadconnected', this.handleGamepadConnected);
+      window.removeEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
     }
     if (this.attachedEl) {
       this.attachedEl.removeEventListener('pointerdown', this.handlePointerDown);
@@ -213,30 +425,38 @@ export class InputMap {
       this.attachedEl = null;
     }
     this.keys.clear();
+    this.resetTransientStates();
   }
 
   /** Mobile virtual joystick setter (-1..1). */
   setVirtualMove(x: number, z: number): void {
-    this.touchMoveX = Math.max(-1, Math.min(1, Number.isFinite(x) ? x : 0));
-    this.touchMoveZ = Math.max(-1, Math.min(1, Number.isFinite(z) ? z : 0));
+    if (Math.hypot(x, z) > 0.08) this.noteDeviceActivity('touch');
+    this.touchMoveX = clamp(x, -1, 1);
+    this.touchMoveZ = clamp(z, -1, 1);
   }
 
   setVirtualJump(active: boolean): void {
+    if (active) this.noteDeviceActivity('touch');
     this.touchJump = active;
   }
 
   setVirtualBoost(active: boolean): void {
+    if (active) this.noteDeviceActivity('touch');
     this.touchBoost = active;
   }
 
   setVirtualAttack(active: boolean): void {
+    if (active) this.noteDeviceActivity('touch');
     const trigger = active && !this.touchAttack;
     this.touchAttack = active;
     if (trigger) this.callbacks.onAttack?.();
   }
 
-  /** Reads combined keyboard + touch state and drains frame-accumulated camera deltas. */
-  consumeState(): InputStateSnapshot {
+  /**
+   * Reads combined keyboard, touch, and gamepad state and drains frame-accumulated camera deltas.
+   */
+  consumeState(dt = 1 / 60): InputStateSnapshot {
+    const stepDt = clamp(dt, 0, 0.1);
     let kx = 0;
     let kz = 0;
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) kx -= 1;
@@ -244,20 +464,133 @@ export class InputMap {
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) kz -= 1;
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) kz += 1;
 
-    const moveX = Math.abs(this.touchMoveX) > 0.04 ? this.touchMoveX : kx;
-    const moveZ = Math.abs(this.touchMoveZ) > 0.04 ? this.touchMoveZ : kz;
+    // Poll Gamepad / Anbernic / Steam Deck
+    let gpMoveX = 0;
+    let gpMoveZ = 0;
+    let gpRightX = 0;
+    let gpRightY = 0;
+    let gpJump = false;
+    let gpBoost = false;
+    let gpDescend = false;
+    let gpAttackHeld = false;
+    let gpCamDeltaYaw = 0;
+    let gpCamDeltaPitch = 0;
+    let ltValue = 0;
+    let rtValue = 0;
+
+    const { gp, count } = queryConnectedGamepad();
+    const gpName = gp?.id ?? null;
+    if (gpName !== this.lastGamepadName || count !== this.lastGamepadCount) {
+      this.lastGamepadName = gpName;
+      this.lastGamepadCount = count;
+      this.emitDeviceChangeIfNeeded();
+    }
+
+    if (gp) {
+      const rawLX = gp.axes[0] ?? 0;
+      const rawLY = gp.axes[1] ?? 0;
+      [gpMoveX, gpMoveZ] = applyRadialDeadzone(rawLX, rawLY);
+
+      const rawRX = gp.axes[2] ?? 0;
+      const useAxis5 =
+        gp.mapping !== 'standard' &&
+        gp.axes.length >= 6 &&
+        Math.abs(gp.axes[3] ?? 0) < 0.05 &&
+        Math.abs(gp.axes[5] ?? 0) > 0.05;
+      const rawRY = useAxis5 ? (gp.axes[5] ?? 0) : (gp.axes[3] ?? 0);
+      [gpRightX, gpRightY] = applyRadialDeadzone(rawRX, rawRY);
+
+      const curButtons: boolean[] = [];
+      const curPressed: number[] = [];
+      for (let i = 0; i < gp.buttons.length; i++) {
+        const b = gp.buttons[i];
+        const pressed = Boolean(b && (b.pressed || b.value > TRIGGER_BUTTON_THRESHOLD));
+        curButtons.push(pressed);
+        if (pressed) curPressed.push(i);
+      }
+      this.pressedButtons = curPressed;
+
+      ltValue = clamp(gp.buttons[6]?.value ?? (curButtons[6] ? 1 : 0), 0, 1);
+      rtValue = clamp(gp.buttons[7]?.value ?? (curButtons[7] ? 1 : 0), 0, 1);
+
+      const anyActivity =
+        curPressed.length > 0 ||
+        ltValue > LT_BOOST_THRESHOLD ||
+        Math.hypot(rawLX, rawLY) > DETECT_STICK_THRESHOLD ||
+        Math.hypot(rawRX, rawRY) > DETECT_STICK_THRESHOLD;
+      if (anyActivity) {
+        this.noteDeviceActivity('gamepad');
+      }
+
+      const dialogOpen = typeof document !== 'undefined' && Boolean(document.querySelector('dialog[open]'));
+      const gameplayActive = this.callbacks.isGameplayActive ? this.callbacks.isGameplayActive() : true;
+      const studioActive = this.callbacks.isStudioActive ? this.callbacks.isStudioActive() : false;
+
+      const justPressed = (idx: number): boolean => Boolean(curButtons[idx] && !this.prevButtons[idx]);
+
+      if (!dialogOpen) {
+        if (justPressed(9)) {
+          this.callbacks.onMenuToggle?.();
+        }
+        if (gameplayActive || studioActive) {
+          if (justPressed(12)) this.callbacks.onToggleAiBar?.();
+          if (justPressed(14)) this.callbacks.onToggleTelemetry?.();
+        }
+        if (gameplayActive) {
+          gpJump = Boolean(curButtons[0]);
+          gpDescend = Boolean(curButtons[1]);
+          gpBoost = ltValue > LT_BOOST_THRESHOLD;
+          gpAttackHeld = Boolean(curButtons[2]) || rtValue > TRIGGER_BUTTON_THRESHOLD;
+
+          if (justPressed(1)) this.callbacks.onDashSpecial?.();
+          if (justPressed(2) || justPressed(7)) this.callbacks.onAttack?.();
+          if (justPressed(3)) this.callbacks.onMountToggle?.();
+          if (justPressed(4)) this.callbacks.onAbilitySlot?.(1);
+          if (justPressed(5)) this.callbacks.onAbilitySlot?.(2);
+          if (justPressed(8)) this.callbacks.onPossessNext?.();
+          if (justPressed(11)) this.callbacks.onCameraReset?.();
+          if (justPressed(13)) this.callbacks.onCraft?.();
+          if (justPressed(15)) this.callbacks.onObserverToggle?.();
+
+          gpCamDeltaYaw = -gpRightX * 2.4 * stepDt;
+          gpCamDeltaPitch = gpRightY * 1.7 * stepDt;
+        }
+      }
+
+      this.prevButtons = curButtons;
+    } else if (this.prevButtons.length > 0 || this.pressedButtons.length > 0) {
+      this.prevButtons = [];
+      this.pressedButtons = [];
+    }
+
+    const moveX =
+      Math.abs(gpMoveX) > 0.04
+        ? gpMoveX
+        : Math.abs(this.touchMoveX) > 0.04
+          ? this.touchMoveX
+          : kx;
+    const moveZ =
+      Math.abs(gpMoveZ) > 0.04
+        ? gpMoveZ
+        : Math.abs(this.touchMoveZ) > 0.04
+          ? this.touchMoveZ
+          : kz;
     const len = Math.hypot(moveX, moveZ);
 
     const state: InputStateSnapshot = {
       moveX: len > 1 ? moveX / len : moveX,
       moveZ: len > 1 ? moveZ / len : moveZ,
-      jump: this.touchJump || this.keys.has('Space'),
-      boost: this.touchBoost || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
-      descend: this.keys.has('ControlLeft') || this.keys.has('ControlRight') || this.keys.has('KeyZ'),
-      attackHeld: this.touchAttack || this.keys.has('KeyF'),
-      cameraDeltaYaw: this.cameraDeltaYaw,
-      cameraDeltaPitch: this.cameraDeltaPitch,
+      jump: gpJump || this.touchJump || this.keys.has('Space'),
+      boost: gpBoost || this.touchBoost || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
+      descend: gpDescend || this.keys.has('ControlLeft') || this.keys.has('ControlRight') || this.keys.has('KeyZ'),
+      attackHeld: gpAttackHeld || this.touchAttack || this.keys.has('KeyF'),
+      cameraDeltaYaw: this.cameraDeltaYaw + gpCamDeltaYaw,
+      cameraDeltaPitch: this.cameraDeltaPitch + gpCamDeltaPitch,
       wheelDelta: this.wheelDelta,
+      rawRightX: gpRightX,
+      rawRightY: gpRightY,
+      ltValue,
+      rtValue,
     };
 
     this.cameraDeltaYaw = 0;

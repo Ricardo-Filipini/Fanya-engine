@@ -13,15 +13,16 @@ import type {
   PbrMaterialSpec,
   SkillRecord,
 } from './core/schemas';
-import type { EngineMode, SignalLogEntry } from './core/SignalBus';
+import type { EngineMode, InputPreference, SignalLogEntry } from './core/SignalBus';
 import { GameEngine, type EngineHudState } from './engine/GameEngine';
 import type { MultiplayerTransport } from './net/MultiplayerManager';
 import type { QualityTierSetting } from './render/RendererBootstrap';
 import { AiCreatorBar, type AiAttachmentDraft } from './ui/AiCreatorBar';
+import { CombatOverlay } from './ui/CombatOverlay';
 import { GameplayHud, type ToastItem } from './ui/GameplayHud';
 import { HarnessRsiDrawer } from './ui/HarnessRsiDrawer';
 import { HubOverlay } from './ui/HubOverlay';
-import { MultiplayerSettingsDialog } from './ui/MultiplayerSettingsDialog';
+import { MultiplayerSettingsDialog, type SettingsTab } from './ui/MultiplayerSettingsDialog';
 import { OntologyCatalogDrawer } from './ui/OntologyCatalogDrawer';
 import { StudioPanel } from './ui/StudioPanel';
 import { TelemetryPanel } from './ui/TelemetryPanel';
@@ -78,6 +79,12 @@ const INITIAL_HUD: EngineHudState = {
   storageMode: 'indexeddb',
   supabaseConfigured: false,
   openRouterConfigured: false,
+  activeInputDevice: 'keyboard',
+  inputPreference: 'auto',
+  gamepadName: null,
+  gamepadConnected: false,
+  rumbleEnabled: true,
+  radar: { playerYaw: 0, range: 65, blips: [], landmarks: [] },
 };
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -110,6 +117,7 @@ export function App() {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [harnessOpen, setHarnessOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('multiplayer');
   const [telemetryOpen, setTelemetryOpen] = useState(false);
   const [lastGlbReport, setLastGlbReport] = useState<GlbImportReport | null>(null);
 
@@ -305,19 +313,54 @@ export function App() {
       }),
     );
 
+    // Wire gamepad / handheld UI action handlers (START, D-Pad ↑, D-Pad ←)
+    engine.setUiActionHandlers({
+      onMenuToggle: () => {
+        const curr = engine.getMode();
+        if (curr === 'hub') engine.setMode('play');
+        else engine.setMode('hub');
+        setHud(engine.getHudState());
+      },
+      onToggleAiBar: () => {
+        if (engine.getMode() === 'play') {
+          setAiExpanded((v) => !v);
+        }
+      },
+      onToggleTelemetry: () => {
+        if (engine.getMode() !== 'hub') {
+          setTelemetryOpen((v) => !v);
+        }
+      },
+    });
+
+    unsubs.push(
+      bus.on('inputDeviceChanged', () => {
+        setHud(engine.getHudState());
+      }),
+    );
+
     // Mount WebGL2/WebGPU engine and load persisted settings asynchronously
     let cancelled = false;
     void engine.mount(host).then(async () => {
       if (cancelled || engineRef.current !== engine) return;
 
       try {
-        const [savedOr, savedSupa, savedQuality, savedMuted] = await Promise.all([
+        const [savedOr, savedSupa, savedQuality, savedMuted, savedInputPref, savedRumble] = await Promise.all([
           engine.storage.loadSetting<Partial<OpenRouterConfig>>('openrouter_config'),
           engine.storage.loadSetting<{ url?: string; publishableKey?: string }>('supabase_config'),
           engine.storage.loadSetting<QualityTierSetting>('quality_tier'),
           engine.storage.loadSetting<boolean>('audio_muted'),
+          engine.storage.loadSetting<InputPreference>('input_preference'),
+          engine.storage.loadSetting<boolean>('rumble_enabled'),
         ]);
         if (cancelled || engineRef.current !== engine) return;
+
+        if (savedInputPref) {
+          engine.setInputPreference(savedInputPref);
+        }
+        if (typeof savedRumble === 'boolean') {
+          engine.setRumbleEnabled(savedRumble);
+        }
 
         if (savedOr) {
           const applied = engine.openRouter.configure(savedOr);
@@ -638,6 +681,9 @@ export function App() {
         aria-label="Viewport 3D em tempo real da Fanya Engine"
       />
 
+      {/* Non-interactive 3D Floating Combat Callouts (damage, crits, elemental reactions) */}
+      <CombatOverlay engineRef={engineRef} active={hud.mode === 'play'} />
+
       {/* Hub Overlay floats cleanly over live sunset valley */}
       {hud.mode === 'hub' && (
         <HubOverlay
@@ -655,7 +701,10 @@ export function App() {
           }}
           onImportGlb={(f) => void handleImportGlb(f)}
           onOpenCatalog={() => setCatalogOpen(true)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => {
+            setSettingsInitialTab('multiplayer');
+            setSettingsOpen(true);
+          }}
         />
       )}
 
@@ -684,7 +733,18 @@ export function App() {
             setHarnessOpen(true);
           }}
           onToggleTelemetry={() => setTelemetryOpen((v) => !v)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => {
+            setSettingsInitialTab('multiplayer');
+            setSettingsOpen(true);
+          }}
+          onOpenControlsSettings={() => {
+            setSettingsInitialTab('controls');
+            setSettingsOpen(true);
+          }}
+          onTeleportLandmark={(x, y, z) => {
+            engineRef.current?.teleportHeroToLandmark(x, y, z);
+            setHud(engineRef.current?.getHudState() ?? hud);
+          }}
           onToggleMute={handleToggleMute}
           onRollback={handleRollback}
           onOpenTrace={() => {
@@ -709,6 +769,7 @@ export function App() {
             canRollback={hud.canRollback}
             jobs={jobs}
             proactiveSuggestion={proactiveSuggestion}
+            activeInputDevice={hud.activeInputDevice}
             onToggleExpanded={setAiExpanded}
             onToggleTrace={setAiTraceOpen}
             onSubmitPrompt={handleSubmitAi}
@@ -827,6 +888,22 @@ export function App() {
         onToggleMute={handleToggleMute}
         backend={hud.backend}
         storageMode={hud.storageMode}
+        initialTab={settingsInitialTab}
+        activeInputDevice={hud.activeInputDevice}
+        inputPreference={hud.inputPreference}
+        gamepadName={hud.gamepadName}
+        gamepadConnected={hud.gamepadConnected}
+        rumbleEnabled={hud.rumbleEnabled}
+        onSetInputPreference={(pref) => {
+          engineRef.current?.setInputPreference(pref);
+          void engineRef.current?.storage.saveSetting('input_preference', pref);
+          if (engineRef.current) setHud(engineRef.current.getHudState());
+        }}
+        onSetRumbleEnabled={(enabled) => {
+          engineRef.current?.setRumbleEnabled(enabled);
+          void engineRef.current?.storage.saveSetting('rumble_enabled', enabled);
+          if (engineRef.current) setHud(engineRef.current.getHudState());
+        }}
       />
     </div>
   );

@@ -10,6 +10,8 @@ import type {
 } from './schemas';
 
 export type EngineMode = 'hub' | 'play' | 'studio' | 'observer';
+export type InputDeviceMode = 'keyboard' | 'gamepad' | 'touch';
+export type InputPreference = 'auto' | InputDeviceMode;
 
 export interface TelemetrySnapshot {
   fps: number;
@@ -53,6 +55,12 @@ export interface SignalMap {
   animationNotifier: { entityId: string; notifier: string; clip: string };
   telemetryTick: TelemetrySnapshot;
   modeChanged: { mode: EngineMode; previous: EngineMode };
+  inputDeviceChanged: {
+    active: InputDeviceMode;
+    preference: InputPreference;
+    gamepadName: string | null;
+    gamepadCount: number;
+  };
   toast: { id: string; level: 'info' | 'success' | 'warning' | 'error'; title: string; detail?: string };
 }
 
@@ -138,6 +146,10 @@ function summarizeSignal<K extends SignalKey>(signal: K, payload: SignalMap[K]):
     case 'animationNotifier': {
       const p = payload as SignalMap['animationNotifier'];
       return `Anim ${p.clip}: ${p.notifier}`;
+    }
+    case 'inputDeviceChanged': {
+      const p = payload as SignalMap['inputDeviceChanged'];
+      return `Controle: ${p.active}${p.gamepadName ? ` (${p.gamepadName.slice(0, 24)})` : ''}`;
     }
     default:
       return String(signal);

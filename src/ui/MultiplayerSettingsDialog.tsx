@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Cloud,
+  Gamepad2,
+  Keyboard,
   LogIn,
   LogOut,
   Save,
+  Smartphone,
   Sparkles,
   Trash2,
   Users,
+  Vibrate,
   Volume2,
   VolumeX,
   X,
@@ -14,6 +18,7 @@ import {
 import type { OpenRouterConfig } from '../ai/providers/OpenRouterClient';
 import type { AuthUserSummary } from '../backend/SupabaseService';
 import type { MultiplayerPeer } from '../core/schemas';
+import type { InputDeviceMode, InputPreference } from '../core/SignalBus';
 import type { MultiplayerTransport } from '../net/MultiplayerManager';
 import type { QualityTierSetting } from '../render/RendererBootstrap';
 import { useNativeModalDialog } from './dialogUtils';
@@ -50,9 +55,37 @@ export interface MultiplayerSettingsDialogProps {
   onToggleMute: () => void;
   backend: 'webgpu' | 'webgl2';
   storageMode: 'indexeddb' | 'memory';
+
+  // Controls / Handheld
+  initialTab?: SettingsTab;
+  activeInputDevice: InputDeviceMode;
+  inputPreference: InputPreference;
+  gamepadName: string | null;
+  gamepadConnected: boolean;
+  rumbleEnabled: boolean;
+  onSetInputPreference: (pref: InputPreference) => void;
+  onSetRumbleEnabled: (enabled: boolean) => void;
 }
 
-type SettingsTab = 'multiplayer' | 'ai' | 'supabase';
+export type SettingsTab = 'multiplayer' | 'ai' | 'supabase' | 'controls';
+
+const HANDHELD_BUTTON_MAP: Array<{ button: string; action: string }> = [
+  { button: 'Analógico Esq.', action: 'Mover personagem / veículo' },
+  { button: 'Analógico Dir.', action: 'Câmera / Girar Estúdio 3D' },
+  { button: 'RT / X', action: 'Atacar / Disparo principal' },
+  { button: 'LT', action: 'Turbo / Zoom Estúdio' },
+  { button: 'A', action: 'Pular / Subir / Confirmar' },
+  { button: 'B', action: 'Dash / Descer / Voltar' },
+  { button: 'Y', action: 'Montar / Embarcar' },
+  { button: 'LB / RB', action: 'Habilidades rápidas' },
+  { button: 'SELECT', action: 'Possuir próximo Player' },
+  { button: 'START', action: 'Abrir / Fechar Hub' },
+  { button: 'R3', action: 'Centralizar câmera' },
+  { button: 'D-Pad ↑', action: 'Barra Criador IA' },
+  { button: 'D-Pad ↓', action: 'Forjar item (Craft)' },
+  { button: 'D-Pad ←', action: 'Painel de Telemetria' },
+  { button: 'D-Pad →', action: 'Modo Observador' },
+];
 
 export function MultiplayerSettingsDialog({
   open,
@@ -79,8 +112,16 @@ export function MultiplayerSettingsDialog({
   onToggleMute,
   backend,
   storageMode,
+  initialTab = 'multiplayer',
+  activeInputDevice,
+  inputPreference,
+  gamepadName,
+  gamepadConnected,
+  rumbleEnabled,
+  onSetInputPreference,
+  onSetRumbleEnabled,
 }: MultiplayerSettingsDialogProps) {
-  const [tab, setTab] = useState<SettingsTab>('multiplayer');
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [roomInput, setRoomInput] = useState(roomId || 'vale-prime');
   const [displayName, setDisplayName] = useState('Criador');
 
@@ -97,7 +138,7 @@ export function MultiplayerSettingsDialog({
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const dialogRef = useNativeModalDialog(open, onClose);
-  const TAB_ORDER: SettingsTab[] = ['multiplayer', 'ai', 'supabase'];
+  const TAB_ORDER: SettingsTab[] = ['multiplayer', 'controls', 'ai', 'supabase'];
 
   useEffect(() => {
     return () => {
@@ -107,6 +148,7 @@ export function MultiplayerSettingsDialog({
 
   useEffect(() => {
     if (!open) return;
+    setTab(initialTab);
     setRoomInput(roomId || 'vale-prime');
     setApiKey(openRouterConfig.apiKey);
     setEdgeUrl(openRouterConfig.edgeFunctionUrl ?? '');
@@ -117,7 +159,7 @@ export function MultiplayerSettingsDialog({
     setSupaUrlInput(supabaseUrl);
     setSupaKeyInput(supabaseKey);
     setFeedback(null);
-  }, [open, roomId, openRouterConfig, supabaseUrl, supabaseKey]);
+  }, [open, initialTab, roomId, openRouterConfig, supabaseUrl, supabaseKey]);
 
   const showTempFeedback = (msg: string) => {
     if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
@@ -165,7 +207,7 @@ export function MultiplayerSettingsDialog({
         </form>
       </div>
 
-      <div className="dialog-tabs" role="tablist" aria-label="Abas de configurações">
+      <div className="dialog-tabs fanya-scroll" role="tablist" aria-label="Abas de configurações">
         <button
           id="settings-tab-multiplayer"
           type="button"
@@ -181,6 +223,20 @@ export function MultiplayerSettingsDialog({
           Multiplayer
         </button>
         <button
+          id="settings-tab-controls"
+          type="button"
+          role="tab"
+          className="dialog-tab"
+          aria-selected={tab === 'controls'}
+          aria-controls="settings-tabpanel"
+          tabIndex={tab === 'controls' ? 0 : -1}
+          onKeyDown={(e) => handleTabKeyDown(e, 1)}
+          onClick={() => setTab('controls')}
+        >
+          <Gamepad2 size={14} aria-hidden="true" />
+          Controles
+        </button>
+        <button
           id="settings-tab-ai"
           type="button"
           role="tab"
@@ -188,7 +244,7 @@ export function MultiplayerSettingsDialog({
           aria-selected={tab === 'ai'}
           aria-controls="settings-tabpanel"
           tabIndex={tab === 'ai' ? 0 : -1}
-          onKeyDown={(e) => handleTabKeyDown(e, 1)}
+          onKeyDown={(e) => handleTabKeyDown(e, 2)}
           onClick={() => setTab('ai')}
         >
           <Sparkles size={14} aria-hidden="true" />
@@ -202,7 +258,7 @@ export function MultiplayerSettingsDialog({
           aria-selected={tab === 'supabase'}
           aria-controls="settings-tabpanel"
           tabIndex={tab === 'supabase' ? 0 : -1}
-          onKeyDown={(e) => handleTabKeyDown(e, 2)}
+          onKeyDown={(e) => handleTabKeyDown(e, 3)}
           onClick={() => setTab('supabase')}
         >
           <Cloud size={14} aria-hidden="true" />
@@ -530,6 +586,108 @@ export function MultiplayerSettingsDialog({
                     {muted ? 'Áudio Silenciado' : 'Áudio Ativo'}
                   </button>
                 </div>
+              </div>
+            </section>
+          </>
+        )}
+        {tab === 'controls' && (
+          <>
+            <div className="gamepad-status-card">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span
+                  className={`status-led${gamepadConnected ? ' status-led-on' : ''}`}
+                  aria-hidden="true"
+                />
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: '0.86rem', color: '#f8fafc' }}>
+                    {gamepadConnected ? (gamepadName || 'Controle conectado') : 'Nenhum controle detectado'}
+                  </div>
+                  <div style={{ fontSize: '0.73rem', color: 'var(--ink-muted)' }}>
+                    {gamepadConnected
+                      ? `Modo ativo agora: ${activeInputDevice === 'gamepad' ? 'Controle' : activeInputDevice === 'touch' ? 'Touch' : 'Teclado & Mouse'}`
+                      : 'Conecte ou pressione qualquer botão do seu controle / Anbernic / Steam Deck.'}
+                  </div>
+                </div>
+              </div>
+              <span className={`chip ${gamepadConnected ? 'chip-success' : ''}`}>
+                {gamepadConnected ? 'Online' : 'Standby'}
+              </span>
+            </div>
+
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <h2 className="studio-section-title">Preferência de Interface</h2>
+              <div className="pref-cards-grid" role="group" aria-label="Modo de controle preferido">
+                {(
+                  [
+                    { id: 'auto', label: 'Automático', desc: 'Detecta ao tocar ou apertar' },
+                    { id: 'gamepad', label: 'Controle', desc: 'Anbernic, Deck, Xbox, PS' },
+                    { id: 'touch', label: 'Touch', desc: 'Joystick e botões virtuais' },
+                    { id: 'keyboard', label: 'Teclado', desc: 'WASD + Mouse no desktop' },
+                  ] as const
+                ).map((opt) => {
+                  const active = inputPreference === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`pref-card${active ? ' pref-card-active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => {
+                        onSetInputPreference(opt.id);
+                        showTempFeedback(`Modo de entrada: ${opt.label}.`);
+                      }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: '0.82rem' }}>
+                        {opt.id === 'gamepad' ? (
+                          <Gamepad2 size={14} aria-hidden="true" />
+                        ) : opt.id === 'touch' ? (
+                          <Smartphone size={14} aria-hidden="true" />
+                        ) : opt.id === 'keyboard' ? (
+                          <Keyboard size={14} aria-hidden="true" />
+                        ) : (
+                          <Sparkles size={14} aria-hidden="true" />
+                        )}
+                        {opt.label}
+                      </span>
+                      <span style={{ fontSize: '0.68rem', color: 'var(--ink-muted)' }}>
+                        {opt.desc}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            <label className="rumble-toggle-row">
+              <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Vibrate size={16} color="#38bdf8" aria-hidden="true" />
+                <span>
+                  <strong style={{ display: 'block', fontSize: '0.82rem' }}>Vibração Háptica (Rumble)</strong>
+                  <span style={{ fontSize: '0.7rem', color: 'var(--ink-muted)' }}>
+                    Resposta tátil em impactos, combos elementais e viagem rápida.
+                  </span>
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                className="fanya-switch"
+                checked={rumbleEnabled}
+                onChange={(e) => {
+                  onSetRumbleEnabled(e.target.checked);
+                  showTempFeedback(e.target.checked ? 'Vibração ativada.' : 'Vibração desativada.');
+                }}
+              />
+            </label>
+
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <h2 className="studio-section-title">Mapa de Botões (Handheld / Anbernic / Xbox / PS)</h2>
+              <div className="controls-map-grid">
+                {HANDHELD_BUTTON_MAP.map((entry) => (
+                  <div key={entry.button} className="controls-map-row">
+                    <span className="gamepad-badge controls-map-key">{entry.button}</span>
+                    <span className="controls-map-desc">{entry.action}</span>
+                  </div>
+                ))}
               </div>
             </section>
           </>

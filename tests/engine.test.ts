@@ -423,3 +423,103 @@ describe('Audit Hardening Regressions', () => {
     ).toBe(false);
   });
 });
+
+describe('Adaptive InputMap (Gamepad / Anbernic / Touch / Keyboard)', () => {
+  it('supports standard gamepad polling, deadzone, button edges, auto-switching, and rumble fallback', async () => {
+    const { InputMap } = await import('../src/engine/InputMap');
+
+    let attacks = 0;
+    let mounts = 0;
+    let possesses = 0;
+    let crafts = 0;
+    let aiToggles = 0;
+    let menus = 0;
+    let telems = 0;
+    let abilityIdx = -1;
+    let lastDevice = '';
+
+    const input = new InputMap({
+      isGameplayActive: () => true,
+      onAttack: () => { attacks++; },
+      onMountToggle: () => { mounts++; },
+      onPossessNext: () => { possesses++; },
+      onCraft: () => { crafts++; },
+      onToggleAiBar: () => { aiToggles++; },
+      onMenuToggle: () => { menus++; },
+      onToggleTelemetry: () => { telems++; },
+      onAbilitySlot: (i) => { abilityIdx = i; },
+      onInputDeviceChange: (info) => { lastDevice = info.active; },
+    });
+
+    const mkButtons = (pressed: Record<number, number>) =>
+      Array.from({ length: 16 }, (_, i) => ({
+        pressed: (pressed[i] ?? 0) > 0.35,
+        value: pressed[i] ?? 0,
+      }));
+
+    let fakePad: Record<string, unknown> | null = {
+      id: 'ANBERNIC RG556 HID Gamepad',
+      mapping: 'standard',
+      connected: true,
+      axes: [0.05, -0.04, 0.0, 0.0], // inside 0.16 deadzone
+      buttons: mkButtons({}),
+    };
+
+    const origGetGamepads = navigator.getGamepads;
+    Object.defineProperty(navigator, 'getGamepads', {
+      configurable: true,
+      value: () => [fakePad],
+    });
+
+    try {
+      // Tiny drift stays deadzoned
+      const s1 = input.consumeState(1 / 60);
+      expect(s1.moveX).toBe(0);
+      expect(s1.moveZ).toBe(0);
+
+      // Stick deflection + button presses trigger auto-switch to 'gamepad' and edge callbacks
+      fakePad = {
+        ...fakePad,
+        axes: [0.85, -0.5, 0.9, 0.0],
+        buttons: mkButtons({ 2: 1, 3: 1, 4: 1, 6: 0.9, 8: 1, 9: 1, 12: 1, 13: 1, 14: 1 }),
+      };
+      const s2 = input.consumeState(0.1);
+      expect(s2.moveX).toBeGreaterThan(0.5);
+      expect(s2.moveZ).toBeLessThan(-0.2);
+      expect(s2.cameraDeltaYaw).toBeLessThan(0); // right stick orbits camera
+      expect(s2.boost).toBe(true); // LT held
+      expect(attacks).toBe(1);
+      expect(mounts).toBe(1);
+      expect(abilityIdx).toBe(1); // LB -> slot 1
+      expect(possesses).toBe(1); // Select
+      expect(menus).toBe(1); // Start
+      expect(aiToggles).toBe(1); // D-Pad Up
+      expect(crafts).toBe(1); // D-Pad Down
+      expect(telems).toBe(1); // D-Pad Left
+      expect(input.getActiveDevice()).toBe('gamepad');
+      expect(lastDevice).toBe('gamepad');
+
+      // Holding same buttons on next frame must NOT re-fire edge callbacks
+      input.consumeState(1 / 60);
+      expect(attacks).toBe(1);
+      expect(mounts).toBe(1);
+
+      // Rumble safely no-ops without hardware actuator
+      expect(() => input.rumble(0.8, 120)).not.toThrow();
+
+      // Virtual touch switches active device to 'touch' in auto mode
+      input.setVirtualMove(0.8, 0);
+      expect(input.getActiveDevice()).toBe('touch');
+
+      // Manual preference override sticks
+      input.setPreference('gamepad');
+      input.setVirtualMove(0.8, 0);
+      expect(input.getActiveDevice()).toBe('gamepad');
+    } finally {
+      Object.defineProperty(navigator, 'getGamepads', {
+        configurable: true,
+        value: origGetGamepads,
+      });
+    }
+  });
+});

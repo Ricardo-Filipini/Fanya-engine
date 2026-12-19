@@ -17,6 +17,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { AiJobTrace, AiProactiveSuggestion } from '../core/schemas';
+import type { InputDeviceMode } from '../core/SignalBus';
 
 export interface AiAttachmentDraft {
   id: string;
@@ -33,6 +34,7 @@ export interface AiCreatorBarProps {
   canRollback: boolean;
   jobs: readonly AiJobTrace[];
   proactiveSuggestion: AiProactiveSuggestion | null;
+  activeInputDevice?: InputDeviceMode;
   onToggleExpanded: (next: boolean) => void;
   onToggleTrace: (next: boolean) => void;
   onSubmitPrompt: (prompt: string, attachments: AiAttachmentDraft[]) => void;
@@ -89,6 +91,7 @@ export function AiCreatorBar({
   canRollback,
   jobs,
   proactiveSuggestion,
+  activeInputDevice = 'keyboard',
   onToggleExpanded,
   onToggleTrace,
   onSubmitPrompt,
@@ -309,7 +312,8 @@ export function AiCreatorBar({
             <Sparkles size={15} aria-hidden="true" style={{ color: 'var(--accent-cyan)' }} />
           )}
           <span>{aiBusy ? 'IA gerando em background…' : 'Criar com IA'}</span>
-          <span className="kbd-badge">/</span>
+          {activeInputDevice === 'gamepad' && <span className="gamepad-badge">↑</span>}
+          {activeInputDevice === 'keyboard' && <span className="kbd-badge">/</span>}
         </button>
       </div>
     );

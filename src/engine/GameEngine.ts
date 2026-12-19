@@ -38,7 +38,12 @@ import {
   type Tier2DecisionTelemetry,
 } from '../core/schemas';
 import { buildSeedCatalog } from '../core/seedCatalog';
-import { SignalBus, type EngineMode } from '../core/SignalBus';
+import {
+  SignalBus,
+  type EngineMode,
+  type InputDeviceMode,
+  type InputPreference,
+} from '../core/SignalBus';
 import { MultiplayerManager } from '../net/MultiplayerManager';
 import { PhysicsWorld, type PhysicsEntityInput } from '../physics/PhysicsWorld';
 import { sampleTerrainHeight, sampleZone, type WorldZone } from '../physics/TerrainHeightfield';
@@ -60,6 +65,42 @@ export interface EngineAbilitySlotHud {
   energyCost: number;
   isCraftable: boolean;
   canCraft: boolean;
+}
+
+export type RadarBlipKind =
+  | 'ally'
+  | 'enemy'
+  | 'boss'
+  | 'mount'
+  | 'vehicle'
+  | 'loot'
+  | 'peer'
+  | 'landmark';
+
+export interface RadarBlip {
+  id: string;
+  dx: number;
+  dz: number;
+  kind: RadarBlipKind;
+  label?: string;
+}
+
+export interface RadarState {
+  playerYaw: number;
+  range: number;
+  blips: RadarBlip[];
+  landmarks: ScenarioBlueprint['landmarks'];
+}
+
+export interface ProjectedCallout {
+  id: string;
+  text: string;
+  color: string;
+  isCrit: boolean;
+  sx: number;
+  sy: number;
+  opacity: number;
+  scale: number;
 }
 
 export interface EngineHudState {
@@ -105,6 +146,12 @@ export interface EngineHudState {
   storageMode: 'indexeddb' | 'memory';
   supabaseConfigured: boolean;
   openRouterConfigured: boolean;
+  activeInputDevice: InputDeviceMode;
+  inputPreference: InputPreference;
+  gamepadName: string | null;
+  gamepadConnected: boolean;
+  rumbleEnabled: boolean;
+  radar: RadarState;
 }
 
 interface EntityVisualSlot {
@@ -260,22 +307,45 @@ export class GameEngine {
     cameraDeltaYaw: 0,
     cameraDeltaPitch: 0,
     wheelDelta: 0,
+    rawRightX: 0,
+    rawRightY: 0,
+    ltValue: 0,
+    rtValue: 0,
   };
 
   // Camera state
   private cameraYaw = 0.0;
   private cameraPitch = 0.34;
   private cameraDistance = 12.5;
+  private cameraShake = 0;
   private cameraLookAt = new THREE.Vector3(0, 4, 2);
   private observerPos = new THREE.Vector3(0, 22, 42);
   private observerYaw = 0;
   private observerPitch = -0.32;
   private tmpVecA = new THREE.Vector3();
   private tmpVecB = new THREE.Vector3();
+  private tmpProjVec = new THREE.Vector3();
   private studioPointerActive = false;
   private studioLastX = 0;
   private studioLastY = 0;
   private unsubRemoteReload: (() => void) | null = null;
+  private uiActionHandlers: {
+    onMenuToggle?: () => void;
+    onToggleAiBar?: () => void;
+    onToggleTelemetry?: () => void;
+  } = {};
+  private callouts: Array<{
+    id: string;
+    text: string;
+    color: string;
+    isCrit: boolean;
+    x: number;
+    y: number;
+    z: number;
+    age: number;
+    maxAge: number;
+  }> = [];
+  private calloutSeq = 0;
 
   constructor() {
     // 1. Seed catalog synchronously with seed protection so remote peers cannot overwrite base IDs
@@ -343,11 +413,82 @@ export class GameEngine {
     });
     this.ruleEngine.setEventEngine(this.eventEngine);
 
-    // Listen to elemental reactions to spawn distinct signature VFX & SFX
+    // Listen to elemental reactions & combat hits for VFX, SFX, hit-shake, rumble, and 3D callouts
+    const elementColor = (el: ElementType): string => {
+      switch (el) {
+        case 'fire': return '#fb923c';
+        case 'water': return '#38bdf8';
+        case 'ice': return '#7dd3fc';
+        case 'lightning': return '#22d3ee';
+        case 'solar': return '#fbbf24';
+        case 'shadow': return '#c084fc';
+        case 'arcane': return '#a78bfa';
+        case 'physical': return '#f8fafc';
+      }
+    };
+
+    this.signalBus.on('damageDealt', (payload) => {
+      const target = this.ecs.getEntity(payload.targetId);
+      if (target) {
+        this.spawnCallout(
+          payload.isCrit ? `${Math.round(payload.amount)}!` : `${Math.round(payload.amount)}`,
+          payload.isCrit ? '#fbbf24' : elementColor(payload.element),
+          payload.isCrit,
+          target.transform.x + (((this.calloutSeq % 5) - 2) * 0.25),
+          target.transform.y + target.height + 0.55,
+          target.transform.z,
+          payload.isCrit ? 1.15 : 0.9,
+        );
+      }
+      const heroId = this.ecs.possessedEntityId;
+      if (payload.isCrit && (payload.sourceId === heroId || payload.targetId === heroId)) {
+        this.cameraShake = Math.min(1, this.cameraShake + 0.36);
+        this.inputMap.rumble(0.8, 160);
+      } else if (payload.targetId === heroId) {
+        this.cameraShake = Math.min(1, this.cameraShake + 0.18);
+        this.inputMap.rumble(0.35, 70);
+      } else if (payload.sourceId === heroId) {
+        this.inputMap.rumble(0.35, 70);
+      }
+    });
+
     this.signalBus.on('elementalReaction', (payload) => {
       this.tmpVecA.set(payload.x, payload.y, payload.z);
       this.vfx.spawnReaction(this.tmpVecA, payload.reaction);
       this.sound.playElementalReaction(payload.reaction);
+      const color =
+        payload.reaction === 'eletrocucao'
+          ? '#22d3ee'
+          : payload.reaction === 'estilhacar'
+            ? '#7dd3fc'
+            : payload.reaction === 'vapor_explosivo'
+              ? '#fb923c'
+              : '#f43f5e';
+      this.spawnCallout(
+        `${payload.label} +${Math.round(payload.bonusDamage)}`,
+        color,
+        true,
+        payload.x,
+        payload.y + 1.4,
+        payload.z,
+        1.45,
+      );
+      this.cameraShake = Math.min(1, this.cameraShake + 0.55);
+      this.inputMap.rumble(0.8, 160);
+    });
+
+    this.signalBus.on('abilityExecuted', (payload) => {
+      if (
+        payload.abilityId === 'ab_dragon_breath' ||
+        payload.abilityId === 'ab_naval_cannon' ||
+        payload.abilityId === 'ab_plasma_lance'
+      ) {
+        const hero = this.getPossessedEntity();
+        if (hero && payload.casterId === hero.id) {
+          this.cameraShake = Math.min(1, this.cameraShake + 0.28);
+          this.inputMap.rumble(0.5, 110);
+        }
+      }
     });
 
     // 3. Wire Multiplayer with validation, seed protection, and rate limiting
@@ -372,6 +513,7 @@ export class GameEngine {
     // 5. Wire InputMap callbacks
     this.inputMap.setCallbacks({
       isGameplayActive: () => this.mode === 'play' || this.mode === 'observer',
+      isStudioActive: () => this.mode === 'studio',
       onAttack: () => {
         this.sound.unlock();
         if (this.mode === 'play') this.triggerPrimaryAttack();
@@ -399,6 +541,21 @@ export class GameEngine {
       onObserverToggle: () => {
         this.sound.unlock();
         if (this.mode === 'play' || this.mode === 'observer') this.toggleObserverMode();
+      },
+      onCameraReset: () => {
+        if (this.mode === 'play') this.resetCameraBehindHero();
+      },
+      onMenuToggle: () => {
+        this.uiActionHandlers.onMenuToggle?.();
+      },
+      onToggleAiBar: () => {
+        this.uiActionHandlers.onToggleAiBar?.();
+      },
+      onToggleTelemetry: () => {
+        this.uiActionHandlers.onToggleTelemetry?.();
+      },
+      onInputDeviceChange: (info) => {
+        this.signalBus.emit('inputDeviceChanged', info);
       },
     });
   }
@@ -597,11 +754,31 @@ export class GameEngine {
       this.fpsAccum = 0;
     }
 
-    // 3. Drain user inputs
-    this.latestInput = this.inputMap.consumeState();
+    // 3. Drain user inputs (including Gamepad/Anbernic/Steam Deck polling)
+    this.latestInput = this.inputMap.consumeState(rawDt);
+    this.cameraShake = Math.max(0, this.cameraShake - rawDt * 3.8);
+
+    // Update floating 3D combat callouts
+    for (let i = this.callouts.length - 1; i >= 0; i--) {
+      this.callouts[i].age += rawDt;
+      if (this.callouts[i].age >= this.callouts[i].maxAge) {
+        this.callouts.splice(i, 1);
+      }
+    }
+
     if (this.mode === 'studio') {
       if (Math.abs(this.latestInput.wheelDelta) > 0.001) {
         this.studioManager.zoom(this.latestInput.wheelDelta * 120);
+      }
+      // Gamepad stick orbit & trigger zoom inside Studio 3D
+      const orbX = Math.abs(this.latestInput.rawRightX) > 0.04 ? this.latestInput.rawRightX : this.latestInput.moveX;
+      const orbY = Math.abs(this.latestInput.rawRightY) > 0.04 ? this.latestInput.rawRightY : this.latestInput.moveZ;
+      if (Math.abs(orbX) > 0.04 || Math.abs(orbY) > 0.04) {
+        this.studioManager.orbit(orbX * 260 * rawDt, orbY * 195 * rawDt);
+      }
+      const triggerZoom = this.latestInput.ltValue - this.latestInput.rtValue;
+      if (Math.abs(triggerZoom) > 0.08) {
+        this.studioManager.zoom(triggerZoom * 240 * rawDt);
       }
       this.studioManager.update(rawDt, this.elapsedSec);
       this.renderer.renderActiveScene(this.studioManager.scene, this.studioManager.camera);
@@ -759,6 +936,8 @@ export class GameEngine {
     this.ecs.clear();
     this.ecs.clearSnapshots();
     this.remoteReloadHistory.clear();
+    this.callouts = [];
+    this.cameraShake = 0;
     this.decisionRuntime.clearCache();
 
     this.ecs.worldLore = {
@@ -1132,6 +1311,7 @@ export class GameEngine {
     target.mount.riderId = rider.id;
     if (target.controller) target.controller.mode = 'human';
     this.sound.playMount();
+    this.inputMap.rumble(0.4, 90);
     this.signalBus.emit('playerMounted', {
       riderId: rider.id,
       targetId: target.id,
@@ -1169,23 +1349,57 @@ export class GameEngine {
     return this.mountEntity(hero, target);
   }
 
+  private applySoftTargetAssist(hero: EntityRecord): EntityRecord | null {
+    if (this.inputMap.getActiveDevice() === 'keyboard') return null;
+    const anchor = hero.mount?.ridingId ? this.ecs.getEntity(hero.mount.ridingId) ?? hero : hero;
+    const fwdX = Math.sin(anchor.transform.rotY);
+    const fwdZ = Math.cos(anchor.transform.rotY);
+    let best: EntityRecord | null = null;
+    let bestScore = Infinity;
+
+    for (const candidate of this.ecs.getPlayers()) {
+      if (candidate.id === hero.id || !candidate.stats?.alive) continue;
+      if (!isHostileFaction(hero.faction, candidate.faction)) continue;
+      const dx = candidate.transform.x - anchor.transform.x;
+      const dz = candidate.transform.z - anchor.transform.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > 18 || dist < 0.01) continue;
+      const dot = (dx * fwdX + dz * fwdZ) / dist;
+      if (dist > 9 && dot < 0.1) continue;
+      const score = dist * (dot > 0.25 ? 0.75 : 1.15);
+      if (score < bestScore) {
+        bestScore = score;
+        best = candidate;
+      }
+    }
+
+    if (best) {
+      const targetYaw = Math.atan2(best.transform.x - anchor.transform.x, best.transform.z - anchor.transform.z);
+      const diff = normalizeAngle(targetYaw - anchor.transform.rotY);
+      anchor.transform.rotY = normalizeAngle(anchor.transform.rotY + diff * 0.72);
+    }
+    return best;
+  }
+
   triggerPrimaryAttack(): boolean {
     const hero = this.getPossessedEntity();
     if (!hero) return false;
+    const assisted = this.applySoftTargetAssist(hero);
     const abIds = this.ruleEngine.getEffectiveAbilityIds(hero);
     if (abIds.length === 0) return false;
-    const aimDir = this.getAimDirection(hero);
-    return this.ruleEngine.executeAbility(hero, abIds[0], this.currentScenario, null, aimDir);
+    const aimDir = this.getAimDirection(hero, assisted);
+    return this.ruleEngine.executeAbility(hero, abIds[0], this.currentScenario, assisted, aimDir);
   }
 
   triggerAbilitySlot(index: number): boolean {
     const hero = this.getPossessedEntity();
     if (!hero) return false;
+    const assisted = this.applySoftTargetAssist(hero);
     const abIds = this.ruleEngine.getEffectiveAbilityIds(hero);
     const id = abIds[index];
     if (!id) return false;
-    const aimDir = this.getAimDirection(hero);
-    return this.ruleEngine.executeAbility(hero, id, this.currentScenario, null, aimDir);
+    const aimDir = this.getAimDirection(hero, assisted);
+    return this.ruleEngine.executeAbility(hero, id, this.currentScenario, assisted, aimDir);
   }
 
   triggerDashSpecial(): boolean {
@@ -1206,13 +1420,13 @@ export class GameEngine {
     return this.ruleEngine.executeAbility(hero, craftId, this.currentScenario);
   }
 
-  private getAimDirection(hero: EntityRecord): { x: number; y: number; z: number } {
+  private getAimDirection(hero: EntityRecord, preferredTarget?: EntityRecord | null): { x: number; y: number; z: number } {
     const anchor = hero.mount?.ridingId ? this.ecs.getEntity(hero.mount.ridingId) ?? hero : hero;
-    const nearest = this.ruleEngine.findNearestHostile(hero, 42);
-    if (nearest) {
-      const dx = nearest.transform.x - anchor.transform.x;
-      const dy = nearest.transform.y + nearest.height * 0.5 - (anchor.transform.y + anchor.height * 0.5);
-      const dz = nearest.transform.z - anchor.transform.z;
+    const target = preferredTarget ?? this.ruleEngine.findNearestHostile(hero, 42);
+    if (target) {
+      const dx = target.transform.x - anchor.transform.x;
+      const dy = target.transform.y + target.height * 0.5 - (anchor.transform.y + anchor.height * 0.5);
+      const dz = target.transform.z - anchor.transform.z;
       const len = Math.hypot(dx, dy, dz) || 1;
       return { x: dx / len, y: dy / len, z: dz / len };
     }
@@ -1631,6 +1845,7 @@ export class GameEngine {
       }
     }
 
+    const gpInfo = this.inputMap.getGamepadInfo();
     const stats = this.renderer.getStats();
     return {
       mode: this.mode,
@@ -1675,6 +1890,180 @@ export class GameEngine {
       storageMode: this.storage.getStorageMode(),
       supabaseConfigured: this.supabase.isConfigured(),
       openRouterConfigured: this.openRouter.isConfigured(),
+      activeInputDevice: this.inputMap.getActiveDevice(),
+      inputPreference: this.inputMap.getPreference(),
+      gamepadName: gpInfo.name,
+      gamepadConnected: gpInfo.connected,
+      rumbleEnabled: this.inputMap.isRumbleEnabled(),
+      radar: this.buildRadarState(anchor),
+    };
+  }
+
+  setUiActionHandlers(handlers: {
+    onMenuToggle?: () => void;
+    onToggleAiBar?: () => void;
+    onToggleTelemetry?: () => void;
+  }): void {
+    this.uiActionHandlers = handlers;
+  }
+
+  setInputPreference(pref: InputPreference): void {
+    this.inputMap.setPreference(pref);
+  }
+
+  setRumbleEnabled(enabled: boolean): void {
+    this.inputMap.setRumbleEnabled(enabled);
+  }
+
+  resetCameraBehindHero(): void {
+    const hero = this.getPossessedEntity();
+    if (!hero) return;
+    const anchor = hero.mount?.ridingId ? this.ecs.getEntity(hero.mount.ridingId) ?? hero : hero;
+    this.cameraYaw = normalizeAngle(anchor.transform.rotY + Math.PI);
+    this.cameraPitch = 0.28;
+  }
+
+  teleportHeroToLandmark(x: number, y: number, z: number): void {
+    const hero = this.getPossessedEntity();
+    if (!hero) return;
+    const mount = hero.mount?.ridingId ? this.ecs.getEntity(hero.mount.ridingId) : null;
+    const anchor = mount ?? hero;
+    const isOrbital = this.currentScenario.id === 'sc_orbital_sector';
+    const isShip = mount?.mount?.vehicleClass === 'ship';
+    const targetY = isOrbital
+      ? y
+      : isShip
+        ? this.ecs.worldLore.physics.waterLevel + 0.35
+        : Math.max(y, sampleTerrainHeight(this.currentScenario.id, x, z) + (anchor.canFly ? 2.5 : 0.35));
+
+    anchor.transform.x = x;
+    anchor.transform.y = targetY;
+    anchor.transform.z = z;
+    anchor.velocity.vx = 0;
+    anchor.velocity.vy = 0;
+    anchor.velocity.vz = 0;
+    if (mount) {
+      hero.transform.x = x;
+      hero.transform.y = targetY + mount.height * 0.45;
+      hero.transform.z = z;
+      hero.velocity.vx = 0;
+      hero.velocity.vy = 0;
+      hero.velocity.vz = 0;
+    }
+
+    this.resetCameraBehindHero();
+    this.cameraLookAt.set(x, targetY + anchor.height * 0.85, z);
+    this.tmpVecA.set(x, targetY, z);
+    this.vfx.spawnHotReloadRing(this.tmpVecA, '#22d3ee');
+    this.sound.playHotReload();
+    this.inputMap.rumble(0.4, 90);
+    this.signalBus.emit('toast', {
+      id: `tp_${Date.now()}`,
+      level: 'info',
+      title: 'Viagem Rápida concluída',
+      detail: `Teletransportado para (${Math.round(x)}, ${Math.round(z)}).`,
+    });
+  }
+
+  private spawnCallout(
+    text: string,
+    color: string,
+    isCrit: boolean,
+    x: number,
+    y: number,
+    z: number,
+    maxAge = 1.0,
+  ): void {
+    if (this.callouts.length >= 14) {
+      this.callouts.shift();
+    }
+    this.callouts.push({
+      id: `co_${++this.calloutSeq}`,
+      text,
+      color,
+      isCrit,
+      x,
+      y,
+      z,
+      age: 0,
+      maxAge,
+    });
+  }
+
+  getProjectedCallouts(): ProjectedCallout[] {
+    if (this.mode !== 'play' || this.callouts.length === 0) return [];
+    const out: ProjectedCallout[] = [];
+    for (let i = 0; i < this.callouts.length; i++) {
+      const c = this.callouts[i];
+      const t = Math.min(1, c.age / c.maxAge);
+      this.tmpProjVec.set(c.x, c.y + t * 2.2, c.z);
+      this.tmpProjVec.project(this.worldCamera);
+      if (this.tmpProjVec.z < -1 || this.tmpProjVec.z > 1) continue;
+      const sx = (this.tmpProjVec.x * 0.5 + 0.5) * 100;
+      const sy = (-this.tmpProjVec.y * 0.5 + 0.5) * 100;
+      if (sx < -10 || sx > 110 || sy < -10 || sy > 110) continue;
+      out.push({
+        id: c.id,
+        text: c.text,
+        color: c.color,
+        isCrit: c.isCrit,
+        sx,
+        sy,
+        opacity: Math.max(0, 1 - t * t),
+        scale: c.isCrit ? 1.18 - t * 0.16 : 0.96 - t * 0.1,
+      });
+    }
+    return out;
+  }
+
+  private buildRadarState(anchor: EntityRecord | null): RadarState {
+    const range = this.currentScenario.id === 'sc_orbital_sector' ? 110 : 65;
+    const ax = anchor?.transform.x ?? 0;
+    const az = anchor?.transform.z ?? 0;
+    const blips: RadarBlip[] = [];
+    const hero = this.getPossessedEntity();
+
+    for (const e of this.ecs.getAllEntities()) {
+      if (blips.length >= 36) break;
+      if (hero && e.id === hero.id) continue;
+      if (anchor && e.id === anchor.id) continue;
+      if (e.kind === 'prop') continue;
+      if (e.stats && !e.stats.alive) continue;
+      const dx = e.transform.x - ax;
+      const dz = e.transform.z - az;
+      if (Math.hypot(dx, dz) > range) continue;
+
+      let kind: RadarBlipKind;
+      if (e.kind === 'loot') {
+        kind = 'loot';
+      } else if (e.mount?.isVehicle) {
+        kind = 'vehicle';
+      } else if (e.kind === 'player' && (e.archetype.includes('boss') || e.archetype === 'dragon')) {
+        kind = 'boss';
+      } else if (e.kind === 'player' && e.mount?.mountable && !e.mount.riderId && (!hero || !isHostileFaction(hero.faction, e.faction))) {
+        kind = 'mount';
+      } else if (hero && isHostileFaction(hero.faction, e.faction)) {
+        kind = 'enemy';
+      } else {
+        kind = 'ally';
+      }
+      blips.push({ id: e.id, dx, dz, kind, label: e.name });
+    }
+
+    for (const peer of this.multiplayer.getPeers()) {
+      if (peer.isSelf) continue;
+      const dx = peer.x - ax;
+      const dz = peer.z - az;
+      if (Math.hypot(dx, dz) <= range) {
+        blips.push({ id: peer.clientId, dx, dz, kind: 'peer', label: peer.displayName });
+      }
+    }
+
+    return {
+      playerYaw: anchor?.transform.rotY ?? 0,
+      range,
+      blips,
+      landmarks: this.currentScenario.landmarks,
     };
   }
 
@@ -2026,6 +2415,18 @@ export class GameEngine {
 
     this.tmpVecB.set(camX, Math.max(camYRaw, terrainFloor), camZ);
     this.worldCamera.position.lerp(this.tmpVecB, Math.min(1, dt * 9));
+
+    // Apply decaying hit-shake unless user prefers reduced motion
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (this.cameraShake > 0.01 && !reducedMotion) {
+      const mag = this.cameraShake * 0.45;
+      this.worldCamera.position.x += Math.sin(this.elapsedSec * 57.3) * mag;
+      this.worldCamera.position.y += Math.cos(this.elapsedSec * 63.1) * mag * 0.7;
+    }
+
     this.worldCamera.lookAt(this.cameraLookAt);
   }
 
