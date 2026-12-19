@@ -1,0 +1,1482 @@
+import * as THREE from 'three';
+import { clone as skeletonClone } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import type {
+  AnimationState,
+  ElementType,
+  ItemBlueprint,
+  PbrMaterialSpec,
+  PlayerBlueprint,
+  ProceduralPartSpec,
+  RigPreset,
+  SocketName,
+} from '../core/schemas';
+import { createPbrMaterial, updateMaterialUniforms } from '../render/MaterialFactory';
+import { ELEMENT_COLORS } from '../render/VfxPool';
+
+export interface BuiltAsset {
+  root: THREE.Group;
+  sockets: Partial<Record<SocketName, THREE.Object3D>>;
+  parts: Record<string, THREE.Object3D>;
+  rigPreset: RigPreset;
+  mixer?: THREE.AnimationMixer;
+  clips?: Record<string, THREE.AnimationAction>;
+  auraMesh?: THREE.Object3D;
+  updateMaterial(spec: Partial<PbrMaterialSpec>): void;
+  dispose(): void;
+}
+
+function makeMaterialBundle(spec: PbrMaterialSpec) {
+  const primary = createPbrMaterial(spec);
+  const secondary = createPbrMaterial(
+    {
+      ...spec,
+      albedo: spec.secondaryColor,
+      emissiveIntensity: Math.min(0.45, spec.emissiveIntensity * 0.2),
+      metalness: Math.max(0.08, spec.metalness * 0.55),
+      roughness: Math.min(0.95, spec.roughness + 0.14),
+    },
+  );
+  const accent = createPbrMaterial(
+    {
+      ...spec,
+      albedo: spec.accentColor,
+      emissive: spec.accentColor,
+      emissiveIntensity: Math.max(0.4, Math.min(4.0, spec.emissiveIntensity * 0.85)),
+      metalness: 0.72,
+      roughness: 0.2,
+    },
+  );
+  const emissive = createPbrMaterial(
+    {
+      ...spec,
+      albedo: spec.emissive !== '#000000' ? spec.emissive : spec.accentColor,
+      emissive: spec.emissive !== '#000000' ? spec.emissive : spec.accentColor,
+      emissiveIntensity: Math.max(1.4, Math.min(4.0, spec.emissiveIntensity > 0 ? spec.emissiveIntensity * 1.15 : 2.2)),
+      metalness: 0.2,
+      roughness: 0.12,
+      texturePreset: 'none',
+    },
+  );
+  const darkMetal = createPbrMaterial({
+    ...spec,
+    albedo: '#1e293b',
+    emissive: '#000000',
+    emissiveIntensity: 0,
+    metalness: 0.85,
+    roughness: 0.34,
+    texturePreset: 'brushed_metal',
+  });
+  const glass = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color('#0f172a'),
+    metalness: 0.15,
+    roughness: 0.08,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.06,
+    transparent: true,
+    opacity: 0.72,
+    emissive: new THREE.Color(spec.accentColor),
+    emissiveIntensity: 0.22,
+  });
+  return { primary, secondary, accent, emissive, darkMetal, glass };
+}
+
+type MaterialBundle = ReturnType<typeof makeMaterialBundle>;
+
+function addShadowMesh(
+  parent: THREE.Object3D,
+  geometry: THREE.BufferGeometry,
+  material: THREE.Material,
+  name?: string,
+): THREE.Mesh {
+  const m = new THREE.Mesh(geometry, material);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  if (name) m.name = name;
+  parent.add(m);
+  return m;
+}
+
+function makeSocket(parent: THREE.Object3D, name: SocketName, x: number, y: number, z: number): THREE.Object3D {
+  const s = new THREE.Object3D();
+  s.name = name;
+  s.position.set(x, y, z);
+  parent.add(s);
+  return s;
+}
+
+function buildBladeGeometry(length = 1.15, width = 0.14): THREE.ExtrudeGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  shape.lineTo(width * 0.52, length * 0.08);
+  shape.lineTo(width * 0.42, length * 0.78);
+  shape.lineTo(0, length);
+  shape.lineTo(-width * 0.42, length * 0.78);
+  shape.lineTo(-width * 0.52, length * 0.08);
+  shape.closePath();
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: 0.032,
+    bevelEnabled: true,
+    bevelSegments: 2,
+    steps: 1,
+    bevelSize: 0.014,
+    bevelThickness: 0.014,
+  });
+  geo.translate(0, 0, -0.016);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function buildWingGeometry(span = 3.2, chord = 1.45): THREE.ExtrudeGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  shape.quadraticCurveTo(span * 0.35, chord * 0.75, span * 0.58, chord * 0.55);
+  shape.quadraticCurveTo(span * 0.85, chord * 0.42, span, chord * 0.1);
+  shape.quadraticCurveTo(span * 0.78, -chord * 0.18, span * 0.62, -chord * 0.55);
+  shape.quadraticCurveTo(span * 0.44, -chord * 0.12, span * 0.28, -chord * 0.62);
+  shape.quadraticCurveTo(span * 0.12, -chord * 0.22, 0, -chord * 0.48);
+  shape.closePath();
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: 0.05,
+    bevelEnabled: true,
+    bevelSegments: 1,
+    bevelSize: 0.018,
+    bevelThickness: 0.018,
+  });
+  geo.translate(0, 0, -0.025);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function buildSailGeometry(width = 3.6, height = 3.4): THREE.BufferGeometry {
+  const geo = new THREE.PlaneGeometry(width, height, 10, 8);
+  const pos = geo.getAttribute('position');
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const nx = x / (width * 0.5);
+    const ny = y / (height * 0.5);
+    // Billowing forward wind curve (+Z)
+    const bulge = (1 - nx * nx * 0.55) * (1 - ny * ny * 0.65) * 0.72;
+    pos.setZ(i, bulge);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createAuraGroup(element: ElementType, radius = 1.25): THREE.Group {
+  const palette = ELEMENT_COLORS[element] ?? ELEMENT_COLORS.arcane;
+  const g = new THREE.Group();
+  g.name = 'aura_group';
+
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: palette.glow,
+    transparent: true,
+    opacity: 0.52,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const baseRing = new THREE.Mesh(new THREE.TorusGeometry(radius, 0.055, 8, 36), ringMat);
+  baseRing.rotation.x = Math.PI * 0.5;
+  baseRing.position.y = 0.08;
+  g.add(baseRing);
+
+  const haloMat = new THREE.MeshBasicMaterial({
+    color: palette.core,
+    transparent: true,
+    opacity: 0.28,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const verticalRing = new THREE.Mesh(new THREE.TorusGeometry(radius * 0.76, 0.03, 6, 28), haloMat);
+  verticalRing.rotation.x = Math.PI * 0.36;
+  verticalRing.position.y = 0.78;
+  g.add(verticalRing);
+
+  const moteGeo = new THREE.OctahedronGeometry(0.085, 0);
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2;
+    const mote = new THREE.Mesh(moteGeo, ringMat);
+    mote.position.set(Math.cos(a) * radius * 0.92, 0.55 + (i % 2) * 0.45, Math.sin(a) * radius * 0.92);
+    g.add(mote);
+  }
+  return g;
+}
+
+function createCustomPartGeometry(shape: ProceduralPartSpec['shape']): THREE.BufferGeometry {
+  switch (shape) {
+    case 'box':
+      return new THREE.BoxGeometry(0.45, 0.45, 0.45);
+    case 'sphere':
+      return new THREE.SphereGeometry(0.28, 16, 12);
+    case 'cylinder':
+      return new THREE.CylinderGeometry(0.2, 0.22, 0.6, 12);
+    case 'cone':
+      return new THREE.ConeGeometry(0.24, 0.65, 10);
+    case 'capsule':
+      return new THREE.CapsuleGeometry(0.18, 0.35, 6, 10);
+    case 'torus':
+      return new THREE.TorusGeometry(0.28, 0.07, 8, 20);
+    case 'lathe': {
+      const pts = [
+        new THREE.Vector2(0.01, 0),
+        new THREE.Vector2(0.24, 0.12),
+        new THREE.Vector2(0.16, 0.36),
+        new THREE.Vector2(0.26, 0.58),
+        new THREE.Vector2(0.01, 0.68),
+      ];
+      return new THREE.LatheGeometry(pts, 14);
+    }
+    case 'extrude_blade':
+      return buildBladeGeometry(0.85, 0.14);
+    case 'tube': {
+      const curve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, 0.25, 0.15),
+        new THREE.Vector3(0, 0.5, 0.05),
+      ]);
+      return new THREE.TubeGeometry(curve, 12, 0.06, 8, false);
+    }
+    case 'wing':
+      return buildWingGeometry(1.4, 0.65);
+    case 'sail':
+      return buildSailGeometry(1.1, 1.1);
+  }
+}
+
+function attachCustomParts(
+  customParts: ProceduralPartSpec[],
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  partsMap: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  for (const spec of customParts) {
+    const mat =
+      spec.colorSlot === 'secondaryColor'
+        ? mats.secondary
+        : spec.colorSlot === 'accentColor'
+          ? mats.accent
+          : spec.colorSlot === 'emissive'
+            ? mats.emissive
+            : mats.primary;
+    const parent = (spec.socket && sockets[spec.socket]) || root;
+    const geo = createCustomPartGeometry(spec.shape);
+    const mesh = addShadowMesh(parent, geo, mat, spec.name);
+    mesh.position.set(spec.position[0], spec.position[1], spec.position[2]);
+    mesh.rotation.set(spec.rotation[0], spec.rotation[1], spec.rotation[2]);
+    mesh.scale.set(spec.scale[0], spec.scale[1], spec.scale[2]);
+    partsMap[spec.name] = mesh;
+
+    if (spec.mirrorX && Math.abs(spec.position[0]) > 0.001) {
+      const mirror = addShadowMesh(parent, geo, mat, `${spec.name}_mirror`);
+      mirror.position.set(-spec.position[0], spec.position[1], spec.position[2]);
+      mirror.rotation.set(spec.rotation[0], -spec.rotation[1], -spec.rotation[2]);
+      mirror.scale.set(-spec.scale[0], spec.scale[1], spec.scale[2]);
+      partsMap[`${spec.name}_mirror`] = mirror;
+    }
+  }
+}
+
+function buildHumanoid(
+  bp: PlayerBlueprint,
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  const isOrc = bp.archetype === 'orc' || bp.archetype === 'boss_orc';
+  const isBoss = bp.archetype === 'boss_orc';
+  const isMage = bp.archetype === 'mage';
+  const shoulderW = isOrc ? 0.39 : 0.31;
+  const torsoW = isOrc ? 0.56 : 0.44;
+  const hipY = 0.88;
+
+  // Pelvis / waist tassets
+  const pelvis = new THREE.Group();
+  pelvis.position.set(0, hipY, 0);
+  root.add(pelvis);
+  parts.pelvis = pelvis;
+
+  const waist = addShadowMesh(pelvis, new THREE.CylinderGeometry(torsoW * 0.42, torsoW * 0.46, 0.24, 10), mats.secondary);
+  waist.position.y = 0.06;
+  const belt = addShadowMesh(pelvis, new THREE.TorusGeometry(torsoW * 0.44, 0.04, 6, 16), mats.accent);
+  belt.rotation.x = Math.PI * 0.5;
+  belt.position.y = 0.05;
+
+  // Layered armored tassets
+  const tassetGeo = new THREE.BoxGeometry(0.18, 0.28, 0.06);
+  for (const side of [-1, 1]) {
+    const tasset = addShadowMesh(pelvis, tassetGeo, isOrc ? mats.secondary : mats.primary);
+    tasset.position.set(side * (torsoW * 0.46), -0.06, 0.04);
+    tasset.rotation.z = side * 0.22;
+  }
+
+  // Legs (articulated hip pivots)
+  for (const [side, key] of [
+    [-1, 'leg_left'],
+    [1, 'leg_right'],
+  ] as const) {
+    const hip = new THREE.Group();
+    hip.position.set(side * 0.14, 0, 0);
+    pelvis.add(hip);
+    parts[key] = hip;
+
+    const thigh = addShadowMesh(hip, new THREE.CapsuleGeometry(isOrc ? 0.105 : 0.088, 0.28, 6, 10), mats.secondary);
+    thigh.position.y = -0.22;
+    const knee = addShadowMesh(hip, new THREE.SphereGeometry(0.085, 10, 8), mats.accent);
+    knee.position.set(0, -0.44, 0.03);
+    const shin = addShadowMesh(hip, new THREE.CylinderGeometry(0.082, 0.098, 0.34, 10), mats.primary);
+    shin.position.y = -0.62;
+    const boot = addShadowMesh(hip, new THREE.BoxGeometry(0.15, 0.13, 0.28), mats.darkMetal);
+    boot.position.set(0, -0.81, 0.05);
+  }
+
+  // Torso cuirass
+  const torso = new THREE.Group();
+  torso.position.set(0, 0.16, 0);
+  pelvis.add(torso);
+  parts.torso = torso;
+
+  const chestPts = [
+    new THREE.Vector2(0.01, 0),
+    new THREE.Vector2(torsoW * 0.44, 0.04),
+    new THREE.Vector2(torsoW * 0.54, 0.28),
+    new THREE.Vector2(torsoW * 0.58, 0.48),
+    new THREE.Vector2(torsoW * 0.34, 0.58),
+    new THREE.Vector2(0.01, 0.6),
+  ];
+  const cuirass = addShadowMesh(torso, new THREE.LatheGeometry(chestPts, 12), mats.primary);
+  cuirass.scale.set(1.05, 1, isOrc ? 0.85 : 0.72);
+  cuirass.position.y = 0.0;
+
+  // Glowing chest emblem core
+  const emblem = addShadowMesh(torso, new THREE.OctahedronGeometry(0.095, 0), mats.emissive);
+  emblem.position.set(0, 0.36, isOrc ? 0.24 : 0.21);
+  emblem.scale.set(0.85, 1.25, 0.45);
+
+  sockets.chest_socket = makeSocket(torso, 'chest_socket', 0, 0.34, 0.22);
+  sockets.back_socket = makeSocket(torso, 'back_socket', 0, 0.44, -0.2);
+
+  // Flowing cloth cape on knights / mages / boss orc
+  if (!isOrc || isBoss) {
+    const capePivot = new THREE.Group();
+    capePivot.position.set(0, 0.54, -0.18);
+    torso.add(capePivot);
+    parts.cape = capePivot;
+
+    const capeGeo = new THREE.PlaneGeometry(0.56, 1.12, 4, 8);
+    const cPos = capeGeo.getAttribute('position');
+    for (let i = 0; i < cPos.count; i++) {
+      const y = cPos.getY(i);
+      const t = (0.56 - y) / 1.12;
+      cPos.setX(i, cPos.getX(i) * (0.72 + t * 0.52));
+      cPos.setZ(i, -t * 0.14 + Math.sin(t * Math.PI) * 0.08);
+    }
+    capeGeo.translate(0, -0.56, 0);
+    capeGeo.computeVertexNormals();
+    const capeMat = createPbrMaterial({
+      ...bp.material,
+      albedo: isBoss ? '#7f1d1d' : isMage ? '#4c1d95' : bp.material.secondaryColor,
+      emissive: '#000000',
+      emissiveIntensity: 0,
+      metalness: 0.06,
+      roughness: 0.85,
+      texturePreset: 'cloth',
+    });
+    capeMat.side = THREE.DoubleSide;
+    addShadowMesh(capePivot, capeGeo, capeMat, 'cape_cloth');
+  }
+
+  // Head & sculpted helm / orc tusks
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 0.62, isOrc ? 0.05 : 0);
+  torso.add(headPivot);
+  parts.head = headPivot;
+
+  const neck = addShadowMesh(headPivot, new THREE.CylinderGeometry(0.09, 0.11, 0.14, 10), mats.darkMetal);
+  neck.position.y = 0.04;
+
+  if (isOrc) {
+    const skull = addShadowMesh(headPivot, new THREE.DodecahedronGeometry(0.19, 1), mats.primary);
+    skull.position.y = 0.22;
+    skull.scale.set(1.06, 1.0, 1.05);
+    const brow = addShadowMesh(headPivot, new THREE.BoxGeometry(0.28, 0.075, 0.18), mats.primary);
+    brow.position.set(0, 0.26, 0.11);
+    const jaw = addShadowMesh(headPivot, new THREE.BoxGeometry(0.24, 0.11, 0.16), mats.primary);
+    jaw.position.set(0, 0.13, 0.12);
+    const tuskGeo = new THREE.ConeGeometry(0.028, 0.12, 6);
+    const tuskMat = new THREE.MeshStandardMaterial({ color: '#f5f0e1', roughness: 0.35 });
+    for (const side of [-1, 1]) {
+      const tusk = addShadowMesh(headPivot, tuskGeo, tuskMat);
+      tusk.position.set(side * 0.08, 0.17, 0.2);
+      tusk.rotation.set(0.35, 0, -side * 0.25);
+      const eye = addShadowMesh(headPivot, new THREE.SphereGeometry(0.024, 8, 6), mats.emissive);
+      eye.position.set(side * 0.068, 0.23, 0.17);
+    }
+    if (isBoss) {
+      const crown = addShadowMesh(headPivot, new THREE.CylinderGeometry(0.19, 0.17, 0.12, 8), mats.darkMetal);
+      crown.position.y = 0.34;
+      const hornGeo = new THREE.ConeGeometry(0.045, 0.28, 7);
+      for (const side of [-1, 1]) {
+        const horn = addShadowMesh(headPivot, hornGeo, mats.accent);
+        horn.position.set(side * 0.18, 0.42, 0.0);
+        horn.rotation.z = -side * 0.58;
+      }
+    }
+  } else {
+    const helmPts = [
+      new THREE.Vector2(0.01, 0),
+      new THREE.Vector2(0.145, 0.02),
+      new THREE.Vector2(0.175, 0.16),
+      new THREE.Vector2(0.16, 0.3),
+      new THREE.Vector2(0.08, 0.38),
+      new THREE.Vector2(0.01, 0.4),
+    ];
+    const helm = addShadowMesh(headPivot, new THREE.LatheGeometry(helmPts, 12), mats.primary);
+    helm.position.y = 0.06;
+    // Glowing visor slit
+    const visor = addShadowMesh(headPivot, new THREE.BoxGeometry(0.22, 0.045, 0.1), mats.emissive);
+    visor.position.set(0, 0.24, 0.14);
+    // Swept knight crest plume
+    const crest = addShadowMesh(headPivot, new THREE.BoxGeometry(0.055, 0.18, 0.34), mats.accent);
+    crest.position.set(0, 0.42, -0.04);
+    crest.rotation.x = -0.25;
+  }
+  sockets.head_socket = makeSocket(headPivot, 'head_socket', 0, 0.45, 0);
+
+  // Shoulders, Pauldrons & Arms
+  for (const [side, key] of [
+    [-1, 'arm_left'],
+    [1, 'arm_right'],
+  ] as const) {
+    const shoulder = new THREE.Group();
+    shoulder.position.set(side * shoulderW, 0.48, 0);
+    torso.add(shoulder);
+    parts[key] = shoulder;
+
+    // Layered pauldron
+    const pauldron = addShadowMesh(
+      shoulder,
+      new THREE.SphereGeometry(isOrc ? 0.185 : 0.155, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.65),
+      mats.primary,
+    );
+    pauldron.position.set(side * 0.04, 0.04, 0);
+    pauldron.rotation.z = -side * 0.35;
+    const trim = addShadowMesh(shoulder, new THREE.TorusGeometry(isOrc ? 0.17 : 0.145, 0.022, 6, 16), mats.accent);
+    trim.rotation.x = Math.PI * 0.5;
+    trim.position.set(side * 0.04, 0.01, 0);
+
+    if (isOrc) {
+      const spike = addShadowMesh(shoulder, new THREE.ConeGeometry(0.036, 0.18, 6), mats.darkMetal);
+      spike.position.set(side * 0.13, 0.16, 0);
+      spike.rotation.z = -side * 0.5;
+    }
+
+    const upperArm = addShadowMesh(shoulder, new THREE.CapsuleGeometry(isOrc ? 0.088 : 0.072, 0.22, 6, 10), mats.secondary);
+    upperArm.position.set(side * 0.04, -0.18, 0);
+    const forearm = addShadowMesh(shoulder, new THREE.CylinderGeometry(0.078, 0.068, 0.28, 10), mats.primary);
+    forearm.position.set(side * 0.05, -0.44, 0.06);
+    forearm.rotation.x = -0.35;
+    const gauntlet = addShadowMesh(shoulder, new THREE.SphereGeometry(0.075, 8, 8), mats.darkMetal);
+    gauntlet.position.set(side * 0.05, -0.58, 0.14);
+
+    if (side === 1) {
+      sockets.hand_right_socket = makeSocket(shoulder, 'hand_right_socket', 0.05, -0.58, 0.18);
+    } else {
+      sockets.hand_left_socket = makeSocket(shoulder, 'hand_left_socket', -0.05, -0.56, 0.16);
+    }
+  }
+}
+
+function buildMech(
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  const pelvis = new THREE.Group();
+  pelvis.position.set(0, 1.05, 0);
+  root.add(pelvis);
+  parts.pelvis = pelvis;
+  addShadowMesh(pelvis, new THREE.BoxGeometry(0.8, 0.28, 0.55), mats.darkMetal);
+
+  for (const [side, key] of [
+    [-1, 'leg_left'],
+    [1, 'leg_right'],
+  ] as const) {
+    const leg = new THREE.Group();
+    leg.position.set(side * 0.36, 0, 0);
+    pelvis.add(leg);
+    parts[key] = leg;
+    addShadowMesh(leg, new THREE.BoxGeometry(0.24, 0.54, 0.28), mats.primary).position.y = -0.28;
+    addShadowMesh(leg, new THREE.BoxGeometry(0.2, 0.52, 0.24), mats.secondary).position.set(0, -0.72, -0.06);
+    addShadowMesh(leg, new THREE.BoxGeometry(0.32, 0.14, 0.48), mats.darkMetal).position.set(0, -0.98, 0.08);
+  }
+
+  const torso = new THREE.Group();
+  torso.position.set(0, 0.35, 0);
+  pelvis.add(torso);
+  parts.torso = torso;
+  addShadowMesh(torso, new THREE.BoxGeometry(1.12, 0.88, 0.86), mats.primary).position.y = 0.35;
+  addShadowMesh(torso, new THREE.BoxGeometry(0.62, 0.32, 0.22), mats.glass).position.set(0, 0.46, 0.4);
+  addShadowMesh(torso, new THREE.BoxGeometry(0.46, 0.08, 0.08), mats.emissive).position.set(0, 0.46, 0.52);
+
+  sockets.pilot_socket = makeSocket(torso, 'pilot_socket', 0, 0.45, 0.15);
+  sockets.thruster_left = makeSocket(torso, 'thruster_left', -0.36, 0.4, -0.52);
+  sockets.thruster_right = makeSocket(torso, 'thruster_right', 0.36, 0.4, -0.52);
+  sockets.turret_top = makeSocket(torso, 'turret_top', 0, 0.9, 0);
+
+  for (const [side, key] of [
+    [-1, 'arm_left'],
+    [1, 'arm_right'],
+  ] as const) {
+    const arm = new THREE.Group();
+    arm.position.set(side * 0.72, 0.55, 0);
+    torso.add(arm);
+    parts[key] = arm;
+    addShadowMesh(arm, new THREE.BoxGeometry(0.36, 0.36, 0.42), mats.accent).position.y = 0.12;
+    addShadowMesh(arm, new THREE.CylinderGeometry(0.11, 0.13, 0.72, 10), mats.darkMetal).position.set(0, -0.25, 0.12);
+    if (side === 1) sockets.hand_right_socket = makeSocket(arm, 'hand_right_socket', 0, -0.52, 0.25);
+    else sockets.hand_left_socket = makeSocket(arm, 'hand_left_socket', 0, -0.52, 0.25);
+  }
+}
+
+function buildQuadruped(
+  bp: PlayerBlueprint,
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  const isWolf = bp.archetype === 'wolf';
+  const bodyY = isWolf ? 0.86 : 1.12;
+  const body = new THREE.Group();
+  body.position.set(0, bodyY, 0);
+  root.add(body);
+  parts.body = body;
+
+  // Sculpted torso
+  const barrel = addShadowMesh(body, new THREE.CapsuleGeometry(isWolf ? 0.28 : 0.34, isWolf ? 0.85 : 0.96, 8, 12), mats.primary);
+  barrel.rotation.x = Math.PI * 0.5;
+  barrel.scale.set(0.95, 1.0, isWolf ? 1.02 : 1.12);
+
+  // Chest fur ruff (wolf) or barding blanket (horse)
+  if (isWolf) {
+    const ruff = addShadowMesh(body, new THREE.DodecahedronGeometry(0.36, 0), mats.secondary);
+    ruff.position.set(0, 0.08, 0.42);
+    ruff.scale.set(1.05, 0.95, 0.88);
+    // Crystalline dorsal ice spines
+    for (let i = 0; i < 4; i++) {
+      const crystal = addShadowMesh(body, new THREE.ConeGeometry(0.055, 0.24 - i * 0.02, 5), mats.emissive);
+      crystal.position.set(0, 0.34, 0.24 - i * 0.22);
+      crystal.rotation.x = -0.38;
+    }
+  } else {
+    const blanket = addShadowMesh(body, new THREE.CylinderGeometry(0.38, 0.38, 0.72, 12, 1, true, 0, Math.PI * 1.15), mats.secondary);
+    blanket.rotation.z = Math.PI * 0.5;
+    blanket.rotation.y = Math.PI * 0.5;
+    blanket.position.set(0, 0.08, -0.05);
+  }
+
+  // Ornate saddle
+  const saddle = addShadowMesh(body, new THREE.BoxGeometry(0.46, 0.14, 0.5), mats.darkMetal);
+  saddle.position.set(0, 0.35, -0.02);
+  const trim = addShadowMesh(body, new THREE.BoxGeometry(0.5, 0.05, 0.54), mats.accent);
+  trim.position.set(0, 0.29, -0.02);
+  sockets.saddle_socket = makeSocket(body, 'saddle_socket', 0, 0.44, -0.02);
+
+  // Neck + sculpted head
+  const neckPivot = new THREE.Group();
+  neckPivot.position.set(0, 0.18, 0.56);
+  body.add(neckPivot);
+  parts.neck = neckPivot;
+
+  const neck = addShadowMesh(neckPivot, new THREE.CylinderGeometry(isWolf ? 0.16 : 0.14, isWolf ? 0.22 : 0.24, isWolf ? 0.48 : 0.72, 10), mats.primary);
+  neck.position.set(0, isWolf ? 0.16 : 0.28, 0.14);
+  neck.rotation.x = isWolf ? 0.72 : 0.48;
+
+  const head = new THREE.Group();
+  head.position.set(0, isWolf ? 0.34 : 0.62, isWolf ? 0.34 : 0.32);
+  neckPivot.add(head);
+  parts.head = head;
+
+  const cranium = addShadowMesh(head, new THREE.BoxGeometry(isWolf ? 0.26 : 0.24, isWolf ? 0.22 : 0.26, 0.34), mats.primary);
+  cranium.position.z = 0.06;
+  const snout = addShadowMesh(head, new THREE.CylinderGeometry(0.065, isWolf ? 0.11 : 0.1, isWolf ? 0.3 : 0.36, 8), mats.primary);
+  snout.rotation.x = Math.PI * 0.5;
+  snout.position.set(0, -0.02, 0.32);
+
+  const earGeo = new THREE.ConeGeometry(0.055, isWolf ? 0.18 : 0.15, 5);
+  for (const side of [-1, 1]) {
+    const ear = addShadowMesh(head, earGeo, isWolf ? mats.secondary : mats.primary);
+    ear.position.set(side * 0.09, 0.18, -0.02);
+    ear.rotation.z = -side * 0.15;
+    const eye = addShadowMesh(head, new THREE.SphereGeometry(0.028, 8, 6), mats.emissive);
+    eye.position.set(side * 0.11, 0.05, 0.16);
+  }
+  sockets.head_socket = makeSocket(head, 'head_socket', 0, 0.24, 0.06);
+
+  if (!isWolf) {
+    // Flowing mane
+    const mane = addShadowMesh(neckPivot, new THREE.BoxGeometry(0.075, 0.58, 0.2), mats.secondary);
+    mane.position.set(0, 0.36, -0.06);
+    mane.rotation.x = 0.45;
+  }
+
+  // Tail
+  const tail = new THREE.Group();
+  tail.position.set(0, 0.16, -0.62);
+  body.add(tail);
+  parts.tail = tail;
+  const tailMesh = addShadowMesh(
+    tail,
+    new THREE.ConeGeometry(isWolf ? 0.12 : 0.11, isWolf ? 0.72 : 0.78, 8),
+    isWolf ? mats.secondary : mats.accent,
+  );
+  tailMesh.rotation.x = isWolf ? -1.15 : -0.45;
+  tailMesh.position.set(0, isWolf ? 0.06 : -0.28, -0.28);
+
+  // 4 Articulated legs
+  const legOffsets: Array<[string, number, number]> = [
+    ['leg_fl', -0.2, 0.42],
+    ['leg_fr', 0.2, 0.42],
+    ['leg_rl', -0.2, -0.45],
+    ['leg_rr', 0.2, -0.45],
+  ];
+  for (const [key, lx, lz] of legOffsets) {
+    const leg = new THREE.Group();
+    leg.position.set(lx, -0.06, lz);
+    body.add(leg);
+    parts[key] = leg;
+
+    const legH = bodyY - 0.14;
+    const upper = addShadowMesh(leg, new THREE.CapsuleGeometry(0.075, legH * 0.4, 6, 8), mats.primary);
+    upper.position.y = -legH * 0.26;
+    const lower = addShadowMesh(leg, new THREE.CylinderGeometry(0.062, 0.052, legH * 0.46, 8), mats.secondary);
+    lower.position.y = -legH * 0.68;
+    const hoof = addShadowMesh(leg, new THREE.CylinderGeometry(0.062, 0.075, 0.1, 8), mats.darkMetal);
+    hoof.position.y = -legH + 0.03;
+  }
+}
+
+function buildWingedDragon(
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  const body = new THREE.Group();
+  body.position.set(0, 1.55, 0);
+  root.add(body);
+  parts.body = body;
+
+  // Armored chest & ribbed underbelly
+  const torso = addShadowMesh(body, new THREE.CapsuleGeometry(0.46, 1.45, 10, 14), mats.primary);
+  torso.rotation.x = Math.PI * 0.5;
+  const belly = addShadowMesh(body, new THREE.CylinderGeometry(0.32, 0.3, 1.5, 10), mats.accent);
+  belly.rotation.x = Math.PI * 0.5;
+  belly.position.y = -0.22;
+
+  // Glowing dorsal ember spines
+  for (let i = 0; i < 6; i++) {
+    const spine = addShadowMesh(body, new THREE.ConeGeometry(0.07, 0.38 - i * 0.025, 5), mats.emissive);
+    spine.position.set(0, 0.46, 0.55 - i * 0.26);
+    spine.rotation.x = -0.45;
+  }
+
+  sockets.saddle_socket = makeSocket(body, 'saddle_socket', 0, 0.52, 0.05);
+
+  // Sinuous multi-segment neck + horned jawed head
+  const neck0 = new THREE.Group();
+  neck0.position.set(0, 0.16, 0.85);
+  body.add(neck0);
+  parts.neck = neck0;
+  const nMesh0 = addShadowMesh(neck0, new THREE.CylinderGeometry(0.24, 0.32, 0.72, 10), mats.primary);
+  nMesh0.position.set(0, 0.25, 0.24);
+  nMesh0.rotation.x = 0.72;
+
+  const head = new THREE.Group();
+  head.position.set(0, 0.54, 0.58);
+  neck0.add(head);
+  parts.head = head;
+
+  addShadowMesh(head, new THREE.BoxGeometry(0.38, 0.28, 0.48), mats.primary).position.z = 0.12;
+  addShadowMesh(head, new THREE.CylinderGeometry(0.085, 0.16, 0.44, 8), mats.primary).position.set(0, -0.02, 0.52);
+  head.children[head.children.length - 1].rotation.x = Math.PI * 0.5;
+  addShadowMesh(head, new THREE.BoxGeometry(0.26, 0.08, 0.38), mats.secondary).position.set(0, -0.14, 0.44);
+
+  const hornGeo = new THREE.ConeGeometry(0.055, 0.56, 6);
+  for (const side of [-1, 1]) {
+    const horn = addShadowMesh(head, hornGeo, mats.secondary);
+    horn.position.set(side * 0.16, 0.22, -0.16);
+    horn.rotation.set(-0.92, 0, -side * 0.3);
+    const eye = addShadowMesh(head, new THREE.SphereGeometry(0.042, 8, 6), mats.emissive);
+    eye.position.set(side * 0.16, 0.08, 0.26);
+  }
+  sockets.head_socket = makeSocket(head, 'head_socket', 0, 0.26, 0.2);
+
+  // Huge sweeping layered bat wings (left/right pivoted for flapping!)
+  const wingGeo = buildWingGeometry(2.85, 1.35);
+  const wingMat = mats.secondary.clone();
+  wingMat.side = THREE.DoubleSide;
+
+  for (const [side, key] of [
+    [-1, 'wing_left'],
+    [1, 'wing_right'],
+  ] as const) {
+    const pivot = new THREE.Group();
+    pivot.position.set(side * 0.38, 0.28, 0.22);
+    body.add(pivot);
+    parts[key] = pivot;
+
+    // Wing bone arm + claw thumb
+    const armBone = addShadowMesh(pivot, new THREE.CylinderGeometry(0.05, 0.085, 2.2, 8), mats.primary);
+    armBone.rotation.z = -side * Math.PI * 0.44;
+    armBone.position.set(side * 1.05, 0.22, 0.24);
+    const mem = addShadowMesh(pivot, wingGeo, wingMat);
+    mem.rotation.x = Math.PI * 0.5;
+    mem.position.set(0, 0.14, 0.05);
+    mem.scale.set(side, 1, 1);
+  }
+
+  // Long segmented tail
+  let prev: THREE.Object3D = body;
+  for (let i = 0; i < 3; i++) {
+    const seg = new THREE.Group();
+    seg.position.set(0, i === 0 ? 0.02 : 0, i === 0 ? -0.92 : -0.68);
+    prev.add(seg);
+    parts[`tail_${i}`] = seg;
+    const r = 0.24 - i * 0.06;
+    const cyl = addShadowMesh(seg, new THREE.CylinderGeometry(r * 0.72, r, 0.78, 8), mats.primary);
+    cyl.rotation.x = Math.PI * 0.5;
+    cyl.position.z = -0.34;
+    if (i === 2) {
+      const tip = addShadowMesh(seg, new THREE.OctahedronGeometry(0.18, 0), mats.emissive);
+      tip.scale.set(0.7, 0.35, 1.5);
+      tip.position.z = -0.82;
+    }
+    prev = seg;
+  }
+
+  // 4 clawed legs anchored to reach ground Y=0
+  for (const [key, lx, lz] of [
+    ['leg_fl', -0.34, 0.55],
+    ['leg_fr', 0.34, 0.55],
+    ['leg_rl', -0.36, -0.58],
+    ['leg_rr', 0.36, -0.58],
+  ] as const) {
+    const leg = new THREE.Group();
+    leg.position.set(lx, -0.18, lz);
+    body.add(leg);
+    parts[key] = leg;
+    addShadowMesh(leg, new THREE.CapsuleGeometry(0.12, 0.56, 6, 8), mats.primary).position.y = -0.4;
+    addShadowMesh(leg, new THREE.CylinderGeometry(0.09, 0.1, 0.62, 8), mats.secondary).position.y = -0.95;
+    addShadowMesh(leg, new THREE.BoxGeometry(0.24, 0.12, 0.34), mats.darkMetal).position.set(0, -1.32, 0.08);
+  }
+}
+
+function buildCar(
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  const chassis = new THREE.Group();
+  chassis.position.set(0, 0.38, 0);
+  root.add(chassis);
+  parts.chassis = chassis;
+
+  // Sleek low-slung supercar side profile extruded wide
+  const shape = new THREE.Shape();
+  shape.moveTo(-2.15, 0.05);
+  shape.lineTo(-2.22, 0.42);
+  shape.lineTo(-1.55, 0.68);
+  shape.lineTo(-0.55, 1.05);
+  shape.lineTo(0.42, 1.02);
+  shape.lineTo(1.22, 0.58);
+  shape.lineTo(2.22, 0.36);
+  shape.lineTo(2.18, 0.05);
+  shape.closePath();
+
+  const bodyGeo = new THREE.ExtrudeGeometry(shape, {
+    depth: 1.72,
+    bevelEnabled: true,
+    bevelSegments: 2,
+    bevelSize: 0.09,
+    bevelThickness: 0.09,
+  });
+  bodyGeo.translate(0, 0, -0.86);
+  // Orient front towards +Z (extrusion currently runs X=length, Y=height, Z=width)
+  bodyGeo.rotateY(-Math.PI * 0.5);
+  bodyGeo.computeVertexNormals();
+  addShadowMesh(chassis, bodyGeo, mats.primary);
+
+  // Tinted canopy glass
+  const canopy = addShadowMesh(chassis, new THREE.BoxGeometry(1.42, 0.34, 1.56), mats.glass);
+  canopy.position.set(0, 0.92, -0.05);
+
+  // Front splitter & glowing LED lightbar headlights
+  addShadowMesh(chassis, new THREE.BoxGeometry(2.02, 0.08, 0.45), mats.darkMetal).position.set(0, 0.02, 2.08);
+  const headlight = addShadowMesh(chassis, new THREE.BoxGeometry(1.76, 0.09, 0.1), mats.emissive);
+  headlight.position.set(0, 0.4, 2.26);
+
+  // Neon underglow skirts
+  const skirtGeo = new THREE.BoxGeometry(0.08, 0.06, 2.8);
+  addShadowMesh(chassis, skirtGeo, mats.emissive).position.set(-0.96, 0.04, 0);
+  addShadowMesh(chassis, skirtGeo, mats.emissive).position.set(0.96, 0.04, 0);
+
+  // Twin rear spoiler wing
+  const wingDeck = addShadowMesh(chassis, new THREE.BoxGeometry(1.98, 0.08, 0.44), mats.darkMetal);
+  wingDeck.position.set(0, 1.08, -2.02);
+  wingDeck.rotation.x = 0.12;
+  for (const side of [-0.55, 0.55]) {
+    addShadowMesh(chassis, new THREE.BoxGeometry(0.09, 0.44, 0.24), mats.accent).position.set(side, 0.84, -1.96);
+  }
+  const taillight = addShadowMesh(chassis, new THREE.BoxGeometry(1.66, 0.1, 0.08), mats.emissive);
+  taillight.position.set(0, 0.56, -2.28);
+
+  // Rear thruster exhaust cones
+  const exGeo = new THREE.ConeGeometry(0.14, 0.45, 10);
+  exGeo.rotateX(-Math.PI * 0.5);
+  for (const [side, key] of [
+    [-0.42, 'thruster_left'],
+    [0.42, 'thruster_right'],
+  ] as const) {
+    const port = addShadowMesh(chassis, new THREE.CylinderGeometry(0.14, 0.16, 0.24, 10), mats.darkMetal);
+    port.rotation.x = Math.PI * 0.5;
+    port.position.set(side, 0.28, -2.28);
+    const flame = addShadowMesh(chassis, exGeo, mats.emissive);
+    flame.position.set(side, 0.28, -2.55);
+    parts[key] = flame;
+    sockets[key] = makeSocket(chassis, key, side, 0.28, -2.4);
+  }
+
+  sockets.pilot_socket = makeSocket(chassis, 'pilot_socket', 0, 0.72, -0.05);
+
+  // 4 neon-rimmed wide wheels touching Y=0
+  const tireGeo = new THREE.CylinderGeometry(0.38, 0.38, 0.34, 18);
+  tireGeo.rotateZ(Math.PI * 0.5);
+  const rimGeo = new THREE.TorusGeometry(0.24, 0.032, 6, 18);
+  rimGeo.rotateY(Math.PI * 0.5);
+
+  for (const [key, wx, wz] of [
+    ['wheel_fl', -0.98, 1.32],
+    ['wheel_fr', 0.98, 1.32],
+    ['wheel_rl', -0.98, -1.32],
+    ['wheel_rr', 0.98, -1.32],
+  ] as const) {
+    const w = new THREE.Group();
+    w.position.set(wx, 0.38, wz);
+    root.add(w);
+    parts[key] = w;
+    addShadowMesh(w, tireGeo, mats.darkMetal);
+    const rim = addShadowMesh(w, rimGeo, mats.emissive);
+    rim.position.x = Math.sign(wx) * 0.16;
+  }
+}
+
+function buildShip(
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  const hullGroup = new THREE.Group();
+  root.add(hullGroup);
+  parts.hull = hullGroup;
+
+  // Curved galleon hull profile
+  const hullShape = new THREE.Shape();
+  hullShape.moveTo(0, 3.8);
+  hullShape.quadraticCurveTo(1.55, 2.3, 1.68, -0.6);
+  hullShape.quadraticCurveTo(1.55, -2.8, 1.12, -3.5);
+  hullShape.lineTo(-1.12, -3.5);
+  hullShape.quadraticCurveTo(-1.55, -2.8, -1.68, -0.6);
+  hullShape.quadraticCurveTo(-1.55, 2.3, 0, 3.8);
+
+  const hullGeo = new THREE.ExtrudeGeometry(hullShape, {
+    depth: 1.55,
+    bevelEnabled: true,
+    bevelSegments: 2,
+    bevelSize: 0.16,
+    bevelThickness: 0.16,
+  });
+  hullGeo.rotateX(Math.PI * 0.5);
+  hullGeo.translate(0, 1.65, 0);
+  hullGeo.computeVertexNormals();
+  addShadowMesh(hullGroup, hullGeo, mats.primary);
+
+  // Raised stern castle / poop deck & bowsprit
+  addShadowMesh(hullGroup, new THREE.BoxGeometry(2.35, 1.25, 2.1), mats.primary).position.set(0, 2.25, -2.35);
+  addShadowMesh(hullGroup, new THREE.BoxGeometry(1.75, 0.42, 0.12), mats.emissive).position.set(0, 2.28, -3.42);
+  const bowsprit = addShadowMesh(hullGroup, new THREE.CylinderGeometry(0.08, 0.16, 3.2, 8), mats.darkMetal);
+  bowsprit.rotation.x = Math.PI * 0.36;
+  bowsprit.position.set(0, 2.25, 4.4);
+
+  // Lanterns along cabin stern
+  const lanternGeo = new THREE.SphereGeometry(0.18, 8, 8);
+  for (const sx of [-0.92, 0, 0.92]) {
+    addShadowMesh(hullGroup, lanternGeo, mats.emissive).position.set(sx, 3.05, -3.25);
+  }
+
+  // Dual masts with billowing curved canvas sails
+  const sailMat = mats.secondary.clone();
+  sailMat.side = THREE.DoubleSide;
+  for (const [key, mz, mh, sw, sh] of [
+    ['sail_main', 0.25, 5.8, 3.8, 3.2],
+    ['sail_fore', 2.05, 4.4, 2.9, 2.3],
+  ] as const) {
+    const mast = addShadowMesh(hullGroup, new THREE.CylinderGeometry(0.11, 0.16, mh, 10), mats.primary);
+    mast.position.set(0, 1.65 + mh * 0.5, mz);
+    const yard = addShadowMesh(hullGroup, new THREE.CylinderGeometry(0.07, 0.07, sw + 0.6, 8), mats.darkMetal);
+    yard.rotation.z = Math.PI * 0.5;
+    yard.position.set(0, 1.65 + mh * 0.85, mz + 0.14);
+
+    const sailPivot = new THREE.Group();
+    sailPivot.position.set(0, 1.65 + mh * 0.52, mz + 0.18);
+    hullGroup.add(sailPivot);
+    parts[key] = sailPivot;
+    addShadowMesh(sailPivot, buildSailGeometry(sw, sh), sailMat);
+  }
+
+  // Broadside cannon turrets
+  const cannonGeo = new THREE.CylinderGeometry(0.09, 0.12, 0.65, 8);
+  cannonGeo.rotateZ(Math.PI * 0.5);
+  for (const cz of [-0.8, 0.6, 1.6]) {
+    addShadowMesh(hullGroup, cannonGeo, mats.darkMetal).position.set(-1.65, 1.55, cz);
+    addShadowMesh(hullGroup, cannonGeo, mats.darkMetal).position.set(1.65, 1.55, cz);
+  }
+
+  sockets.pilot_socket = makeSocket(hullGroup, 'pilot_socket', 0, 2.95, -2.0);
+  sockets.turret_top = makeSocket(hullGroup, 'turret_top', 0, 3.0, 0.25);
+}
+
+function buildSpaceship(
+  bp: PlayerBlueprint | ItemBlueprint,
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  const isDrone = 'archetype' in bp && bp.archetype === 'drone';
+  const ship = new THREE.Group();
+  ship.position.set(0, 1.15, 0);
+  root.add(ship);
+  parts.body = ship;
+
+  if (isDrone) {
+    // Angular orbital interceptor drone
+    const core = addShadowMesh(ship, new THREE.OctahedronGeometry(0.82, 0), mats.primary);
+    core.scale.set(1.1, 0.55, 1.45);
+    const eye = addShadowMesh(ship, new THREE.SphereGeometry(0.32, 12, 10), mats.emissive);
+    eye.position.set(0, 0, 0.92);
+    const wingShape = new THREE.Shape();
+    wingShape.moveTo(0, 0.6);
+    wingShape.lineTo(1.9, -0.45);
+    wingShape.lineTo(1.3, -1.0);
+    wingShape.lineTo(0, -0.5);
+    wingShape.closePath();
+    const wGeo = new THREE.ExtrudeGeometry(wingShape, { depth: 0.1, bevelEnabled: true, bevelSize: 0.03, bevelThickness: 0.03 });
+    wGeo.rotateX(Math.PI * 0.5);
+    const wl = addShadowMesh(ship, wGeo, mats.secondary);
+    wl.position.set(-0.55, 0.05, 0);
+    wl.scale.x = -1;
+    const wr = addShadowMesh(ship, wGeo, mats.secondary);
+    wr.position.set(0.55, 0.05, 0);
+    sockets.thruster_left = makeSocket(ship, 'thruster_left', -0.45, 0, -1.1);
+    sockets.thruster_right = makeSocket(ship, 'thruster_right', 0.45, 0, -1.1);
+    const droneExGeo = new THREE.ConeGeometry(0.18, 0.65, 8);
+    droneExGeo.rotateX(-Math.PI * 0.5);
+    parts.thruster_left = addShadowMesh(ship, droneExGeo, mats.emissive);
+    parts.thruster_left.position.set(-0.45, 0, -1.25);
+    parts.thruster_right = addShadowMesh(ship, droneExGeo, mats.emissive);
+    parts.thruster_right.position.set(0.45, 0, -1.25);
+    return;
+  }
+
+  // Sleek Fanya-X Starfighter delta fuselage
+  const nose = addShadowMesh(ship, new THREE.ConeGeometry(0.58, 3.1, 8), mats.primary);
+  nose.rotation.x = Math.PI * 0.5;
+  nose.scale.set(1.25, 1.0, 0.65);
+  nose.position.set(0, 0, 1.55);
+
+  const fuselage = addShadowMesh(ship, new THREE.BoxGeometry(1.28, 0.58, 2.35), mats.primary);
+  fuselage.position.set(0, 0, -0.55);
+
+  // Tinted canopy cockpit
+  const canopy = addShadowMesh(ship, new THREE.SphereGeometry(0.56, 14, 10), mats.glass);
+  canopy.scale.set(0.86, 0.62, 1.85);
+  canopy.position.set(0, 0.34, 0.25);
+
+  // Swept delta wings + canted stabilizers
+  const dShape = new THREE.Shape();
+  dShape.moveTo(0, 0.95);
+  dShape.lineTo(2.65, -0.95);
+  dShape.lineTo(2.4, -1.65);
+  dShape.lineTo(0, -1.1);
+  dShape.closePath();
+  const dGeo = new THREE.ExtrudeGeometry(dShape, { depth: 0.12, bevelEnabled: true, bevelSize: 0.03, bevelThickness: 0.03 });
+  dGeo.rotateX(Math.PI * 0.5);
+  const wingR = addShadowMesh(ship, dGeo, mats.primary);
+  wingR.position.set(0.45, -0.05, -0.2);
+  const wingL = addShadowMesh(ship, dGeo, mats.primary);
+  wingL.position.set(-0.45, -0.05, -0.2);
+  wingL.scale.x = -1;
+
+  for (const side of [-1, 1]) {
+    const stab = addShadowMesh(ship, new THREE.BoxGeometry(0.1, 0.95, 1.15), mats.accent);
+    stab.position.set(side * 1.15, 0.42, -1.15);
+    stab.rotation.z = -side * 0.28;
+    // Wingtip laser cannon
+    const gun = addShadowMesh(ship, new THREE.CylinderGeometry(0.045, 0.055, 1.9, 8), mats.darkMetal);
+    gun.rotation.x = Math.PI * 0.5;
+    gun.position.set(side * 2.55, -0.08, 0.25);
+    const tip = addShadowMesh(ship, new THREE.SphereGeometry(0.07, 8, 6), mats.emissive);
+    tip.position.set(side * 2.55, -0.08, 1.2);
+  }
+
+  // Twin ion thruster nacelles + additive exhaust cones
+  const exGeo = new THREE.ConeGeometry(0.24, 1.25, 12);
+  exGeo.rotateX(-Math.PI * 0.5);
+  for (const [side, key] of [
+    [-0.56, 'thruster_left'],
+    [0.56, 'thruster_right'],
+  ] as const) {
+    const nacelle = addShadowMesh(ship, new THREE.CylinderGeometry(0.26, 0.3, 1.35, 12), mats.darkMetal);
+    nacelle.rotation.x = Math.PI * 0.5;
+    nacelle.position.set(side, 0, -1.6);
+    const ring = addShadowMesh(ship, new THREE.TorusGeometry(0.24, 0.04, 6, 16), mats.emissive);
+    ring.position.set(side, 0, -2.26);
+    const flame = addShadowMesh(ship, exGeo, mats.emissive);
+    flame.position.set(side, 0, -2.85);
+    parts[key] = flame;
+    sockets[key] = makeSocket(ship, key, side, 0, -2.3);
+  }
+  sockets.pilot_socket = makeSocket(ship, 'pilot_socket', 0, 0.36, 0.15);
+}
+
+function buildWeaponOrProp(
+  bp: ItemBlueprint,
+  root: THREE.Group,
+  mats: MaterialBundle,
+): void {
+  const idLow = `${bp.id} ${bp.name}`.toLowerCase();
+
+  if (bp.itemType === 'weapon') {
+    if (idLow.includes('axe') || idLow.includes('machado')) {
+      addShadowMesh(root, new THREE.CylinderGeometry(0.036, 0.044, 1.35, 8), mats.secondary).position.y = 0.65;
+      const head = new THREE.Shape();
+      head.moveTo(0, -0.05);
+      head.quadraticCurveTo(0.38, -0.26, 0.42, 0.14);
+      head.quadraticCurveTo(0.38, 0.5, 0, 0.25);
+      head.closePath();
+      const hGeo = new THREE.ExtrudeGeometry(head, { depth: 0.06, bevelEnabled: true, bevelSize: 0.015, bevelThickness: 0.015 });
+      hGeo.translate(0, 0, -0.03);
+      const bladeL = addShadowMesh(root, hGeo, mats.primary);
+      bladeL.position.set(0.02, 1.05, 0);
+      const bladeR = addShadowMesh(root, hGeo, mats.primary);
+      bladeR.position.set(-0.02, 1.05, 0);
+      bladeR.scale.x = -1;
+      addShadowMesh(root, new THREE.BoxGeometry(0.08, 0.42, 0.09), mats.emissive).position.set(0.36, 1.18, 0);
+      return;
+    }
+
+    if (idLow.includes('halberd') || idLow.includes('alabarda')) {
+      addShadowMesh(root, new THREE.CylinderGeometry(0.032, 0.038, 2.05, 8), mats.secondary).position.y = 1.0;
+      addShadowMesh(root, buildBladeGeometry(0.58, 0.11), mats.primary).position.y = 1.92;
+      const crescent = addShadowMesh(root, new THREE.TorusGeometry(0.24, 0.045, 6, 16, Math.PI), mats.emissive);
+      crescent.position.set(0.08, 1.65, 0);
+      crescent.rotation.z = -Math.PI * 0.5;
+      return;
+    }
+
+    // Heroic Runic / Solar Sword
+    const blade = addShadowMesh(root, buildBladeGeometry(1.18, 0.16), mats.primary);
+    blade.position.y = 0.28;
+    const fuller = addShadowMesh(root, new THREE.BoxGeometry(0.042, 0.86, 0.058), mats.emissive);
+    fuller.position.y = 0.78;
+    const guard = addShadowMesh(root, new THREE.BoxGeometry(0.46, 0.075, 0.12), mats.accent);
+    guard.position.y = 0.26;
+    const grip = addShadowMesh(root, new THREE.CylinderGeometry(0.032, 0.036, 0.26, 8), mats.secondary);
+    grip.position.y = 0.12;
+    addShadowMesh(root, new THREE.OctahedronGeometry(0.068, 0), mats.emissive).position.y = 0.0;
+    return;
+  }
+
+  if (bp.itemType === 'armor' || idLow.includes('shield') || idLow.includes('egide')) {
+    const s = new THREE.Shape();
+    s.moveTo(0, -0.45);
+    s.quadraticCurveTo(0.36, -0.18, 0.34, 0.38);
+    s.lineTo(0, 0.44);
+    s.lineTo(-0.34, 0.38);
+    s.quadraticCurveTo(-0.36, -0.18, 0, -0.45);
+    const geo = new THREE.ExtrudeGeometry(s, { depth: 0.06, bevelEnabled: true, bevelSize: 0.025, bevelThickness: 0.025 });
+    geo.translate(0, 0.45, -0.03);
+    addShadowMesh(root, geo, mats.primary);
+    addShadowMesh(root, new THREE.OctahedronGeometry(0.14, 0), mats.emissive).position.set(0, 0.52, 0.06);
+    return;
+  }
+
+  if (bp.itemType === 'resource') {
+    if (idLow.includes('wood') || idLow.includes('madeira')) {
+      for (const [ox, oz, ry] of [
+        [-0.14, 0, 0.1],
+        [0.14, 0.04, -0.12],
+        [0, 0.18, 0.04],
+      ]) {
+        const log = addShadowMesh(root, new THREE.CylinderGeometry(0.14, 0.15, 0.85, 8), mats.primary);
+        log.position.set(ox, 0.42, oz);
+        log.rotation.z = ry;
+      }
+      const band = addShadowMesh(root, new THREE.TorusGeometry(0.28, 0.03, 6, 18), mats.emissive);
+      band.rotation.x = Math.PI * 0.5;
+      band.position.y = 0.42;
+      return;
+    }
+    // Floating hexagonal crystal cluster
+    addShadowMesh(root, new THREE.DodecahedronGeometry(0.32, 0), mats.darkMetal).position.y = 0.15;
+    for (const [ox, oz, h, tilt] of [
+      [0, 0, 0.92, 0.05],
+      [0.2, 0.08, 0.62, -0.35],
+      [-0.18, -0.1, 0.56, 0.32],
+    ]) {
+      const crystal = addShadowMesh(root, new THREE.CylinderGeometry(0.06, 0.16, h, 6), mats.emissive);
+      crystal.position.set(ox, h * 0.48 + 0.12, oz);
+      crystal.rotation.z = tilt;
+    }
+    return;
+  }
+
+  if (bp.itemType === 'consumable') {
+    // LatheGeometry alchemy elixir flask
+    const pts = [
+      new THREE.Vector2(0.01, 0),
+      new THREE.Vector2(0.26, 0.05),
+      new THREE.Vector2(0.3, 0.24),
+      new THREE.Vector2(0.1, 0.48),
+      new THREE.Vector2(0.11, 0.68),
+      new THREE.Vector2(0.15, 0.72),
+    ];
+    addShadowMesh(root, new THREE.LatheGeometry(pts, 16), mats.glass);
+    addShadowMesh(root, new THREE.SphereGeometry(0.22, 12, 10), mats.emissive).position.y = 0.24;
+    addShadowMesh(root, new THREE.CylinderGeometry(0.09, 0.08, 0.12, 10), mats.secondary).position.y = 0.74;
+    return;
+  }
+
+  addShadowMesh(root, new THREE.DodecahedronGeometry(0.45, 0), mats.primary).position.y = 0.45;
+}
+
+const GLB_ANIM_PATTERNS: Array<{ state: AnimationState; patterns: RegExp[] }> = [
+  { state: 'idle', patterns: [/idle/i, /stand/i, /breath/i, /rest/i] },
+  { state: 'walk', patterns: [/walk/i, /march/i, /trot/i] },
+  { state: 'run', patterns: [/run/i, /sprint/i, /jog/i] },
+  { state: 'gallop', patterns: [/gallop/i, /canter/i] },
+  { state: 'fly', patterns: [/fly/i, /flap/i, /glide/i, /hover/i] },
+  { state: 'primary_attack', patterns: [/attack/i, /slash/i, /swing/i, /strike/i, /punch/i, /bite/i] },
+  { state: 'hit_react', patterns: [/hit/i, /hurt/i, /damage/i, /stagger/i] },
+  { state: 'death', patterns: [/death/i, /die/i, /fall/i, /dead/i] },
+];
+
+function cloneGlbInstance(template: THREE.Object3D): THREE.Object3D {
+  let hasSkinned = false;
+  template.traverse((obj) => {
+    if (obj instanceof THREE.SkinnedMesh) hasSkinned = true;
+  });
+
+  const cloned = hasSkinned ? skeletonClone(template) : template.clone(true);
+  cloned.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      // Mark shared GLB geometry so instance dispose() never invalidates sibling clones or templates.
+      if (obj.geometry) {
+        obj.geometry.userData.sharedGlb = true;
+      }
+      // Clone materials per instance so updateMaterial() / hitFlash / dispose() stay isolated.
+      if (Array.isArray(obj.material)) {
+        obj.material = obj.material.map((m) => m.clone());
+      } else if (obj.material) {
+        obj.material = obj.material.clone();
+      }
+      obj.castShadow = true;
+      obj.receiveShadow = true;
+    }
+  });
+  return cloned;
+}
+
+function bindGlbAnimations(
+  cloned: THREE.Object3D,
+  animations?: THREE.AnimationClip[],
+): { mixer?: THREE.AnimationMixer; clips?: Record<string, THREE.AnimationAction> } {
+  if (!animations || animations.length === 0) return {};
+  const mixer = new THREE.AnimationMixer(cloned);
+  const clips: Record<string, THREE.AnimationAction> = {};
+  for (const clip of animations) {
+    for (const rule of GLB_ANIM_PATTERNS) {
+      if (clips[rule.state]) continue;
+      if (rule.patterns.some((re) => re.test(clip.name))) {
+        clips[rule.state] = mixer.clipAction(clip);
+      }
+    }
+  }
+  if (!clips.idle && animations[0]) {
+    clips.idle = mixer.clipAction(animations[0]);
+  }
+  clips.idle?.play();
+  return { mixer, clips };
+}
+
+function finalizeBuiltAsset(
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  rigPreset: RigPreset,
+  mats: MaterialBundle,
+  auraMesh?: THREE.Object3D,
+  mixer?: THREE.AnimationMixer,
+  clips?: Record<string, THREE.AnimationAction>,
+): BuiltAsset {
+  const matRefs = [mats.primary, mats.secondary, mats.accent, mats.emissive];
+  const clonedGlb = parts.custom_glb;
+
+  return {
+    root,
+    sockets,
+    parts,
+    rigPreset,
+    mixer,
+    clips,
+    auraMesh,
+    updateMaterial(spec: Partial<PbrMaterialSpec>) {
+      for (const m of matRefs) {
+        updateMaterialUniforms(m, spec);
+      }
+      if (clonedGlb) {
+        clonedGlb.traverse((child) => {
+          if (child instanceof THREE.Mesh) {
+            const list = Array.isArray(child.material) ? child.material : [child.material];
+            for (const cm of list) updateMaterialUniforms(cm, spec);
+          }
+        });
+      }
+    },
+    dispose() {
+      if (mixer) {
+        mixer.stopAllAction();
+        mixer.uncacheRoot(clonedGlb ?? root);
+      }
+      root.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          // Never dispose geometry shared across GLB clones.
+          if (obj.geometry && !obj.geometry.userData.sharedGlb) {
+            obj.geometry.dispose();
+          }
+          const list = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const m of list) {
+            m.dispose();
+          }
+        }
+      });
+    },
+  };
+}
+
+function groundAndScale(root: THREE.Group, scale: number): void {
+  root.scale.setScalar(scale);
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(root);
+  if (Number.isFinite(box.min.y) && Math.abs(box.min.y) > 0.01) {
+    root.position.y -= box.min.y;
+  }
+}
+
+export function buildItemVisual(
+  bp: ItemBlueprint,
+  customGlbRoot?: THREE.Object3D,
+  customGlbAnimations?: THREE.AnimationClip[],
+): BuiltAsset {
+  const root = new THREE.Group();
+  root.name = `item_${bp.id}`;
+  const sockets: Partial<Record<SocketName, THREE.Object3D>> = {};
+  const parts: Record<string, THREE.Object3D> = {};
+  const mats = makeMaterialBundle(bp.material);
+  let mixer: THREE.AnimationMixer | undefined;
+  let clips: Record<string, THREE.AnimationAction> | undefined;
+
+  if (customGlbRoot) {
+    const clone = cloneGlbInstance(customGlbRoot);
+    root.add(clone);
+    parts.custom_glb = clone;
+    const bound = bindGlbAnimations(clone, customGlbAnimations);
+    mixer = bound.mixer;
+    clips = bound.clips;
+  } else if (bp.rigPreset === 'vehicle_wheel_v1' || bp.vehicleClass === 'car') {
+    buildCar(root, sockets, parts, mats);
+  } else if (bp.rigPreset === 'ship_v1' || bp.vehicleClass === 'ship') {
+    buildShip(root, sockets, parts, mats);
+  } else if (bp.rigPreset === 'spaceship_v1' || bp.vehicleClass === 'spaceship') {
+    buildSpaceship(bp, root, sockets, parts, mats);
+  } else {
+    buildWeaponOrProp(bp, root, mats);
+  }
+
+  attachCustomParts(bp.parts ?? [], root, sockets, parts, mats);
+  groundAndScale(root, bp.scale);
+
+  return finalizeBuiltAsset(root, sockets, parts, bp.rigPreset, mats, undefined, mixer, clips);
+}
+
+export function buildPlayerVisual(
+  bp: PlayerBlueprint,
+  equippedItems: ItemBlueprint[] = [],
+  customGlbRoot?: THREE.Object3D,
+  customGlbAnimations?: THREE.AnimationClip[],
+): BuiltAsset {
+  const root = new THREE.Group();
+  root.name = `player_${bp.id}`;
+  const sockets: Partial<Record<SocketName, THREE.Object3D>> = {};
+  const parts: Record<string, THREE.Object3D> = {};
+  const mats = makeMaterialBundle(bp.material);
+  let mixer: THREE.AnimationMixer | undefined;
+  let clips: Record<string, THREE.AnimationAction> | undefined;
+
+  if (customGlbRoot) {
+    const clone = cloneGlbInstance(customGlbRoot);
+    root.add(clone);
+    parts.custom_glb = clone;
+    const bound = bindGlbAnimations(clone, customGlbAnimations);
+    mixer = bound.mixer;
+    clips = bound.clips;
+
+    // Bind any existing standard sockets detected inside the imported GLB clone
+    const knownSockets: SocketName[] = [
+      'hand_right_socket',
+      'hand_left_socket',
+      'back_socket',
+      'head_socket',
+      'chest_socket',
+      'saddle_socket',
+      'pilot_socket',
+      'thruster_left',
+      'thruster_right',
+      'turret_top',
+    ];
+    clone.traverse((obj) => {
+      if (knownSockets.includes(obj.name as SocketName)) {
+        const sName = obj.name as SocketName;
+        if (!sockets[sName]) sockets[sName] = obj;
+      }
+    });
+    if (!sockets.hand_right_socket) sockets.hand_right_socket = makeSocket(root, 'hand_right_socket', 0.45, 1.0, 0.2);
+    if (!sockets.hand_left_socket) sockets.hand_left_socket = makeSocket(root, 'hand_left_socket', -0.45, 1.0, 0.2);
+    if (!sockets.head_socket) sockets.head_socket = makeSocket(root, 'head_socket', 0, 1.9, 0);
+    if (!sockets.chest_socket) sockets.chest_socket = makeSocket(root, 'chest_socket', 0, 1.25, 0.2);
+    if (!sockets.back_socket) sockets.back_socket = makeSocket(root, 'back_socket', 0, 1.25, -0.2);
+  } else {
+    switch (bp.rigPreset) {
+      case 'humanoid_v1':
+        buildHumanoid(bp, root, sockets, parts, mats);
+        break;
+      case 'mech_v1':
+        buildMech(root, sockets, parts, mats);
+        break;
+      case 'quadruped_v1':
+        buildQuadruped(bp, root, sockets, parts, mats);
+        break;
+      case 'winged_v1':
+        buildWingedDragon(root, sockets, parts, mats);
+        break;
+      case 'vehicle_wheel_v1':
+        buildCar(root, sockets, parts, mats);
+        break;
+      case 'ship_v1':
+        buildShip(root, sockets, parts, mats);
+        break;
+      case 'spaceship_v1':
+        buildSpaceship(bp, root, sockets, parts, mats);
+        break;
+      default:
+        addShadowMesh(root, new THREE.DodecahedronGeometry(0.65, 0), mats.primary).position.y = 0.65;
+        break;
+    }
+  }
+
+  attachCustomParts(bp.extraParts ?? [], root, sockets, parts, mats);
+
+  // Attach equipped items into their respective sockets
+  for (const item of equippedItems) {
+    const targetSocket = item.socket ? sockets[item.socket] : sockets.hand_right_socket;
+    if (!targetSocket) continue;
+    const itemAsset = buildItemVisual(item);
+    if (item.socket === 'hand_right_socket') {
+      itemAsset.root.rotation.set(Math.PI * 0.42, 0, 0);
+    } else if (item.socket === 'hand_left_socket') {
+      itemAsset.root.position.set(-0.08, -0.35, 0.08);
+      itemAsset.root.rotation.set(0, -Math.PI * 0.42, 0);
+    }
+    targetSocket.add(itemAsset.root);
+    parts[`equipped_${item.id}`] = itemAsset.root;
+  }
+
+  let auraMesh: THREE.Object3D | undefined;
+  if (bp.auraElement) {
+    auraMesh = createAuraGroup(bp.auraElement, bp.rigPreset === 'winged_v1' ? 2.1 : 1.05);
+    root.add(auraMesh);
+  }
+
+  groundAndScale(root, bp.scale);
+
+  return finalizeBuiltAsset(root, sockets, parts, bp.rigPreset, mats, auraMesh, mixer, clips);
+}
+
+export function buildLootBeacon(itemName: string, element: ElementType): THREE.Group {
+  const palette = ELEMENT_COLORS[element] ?? ELEMENT_COLORS.arcane;
+  const g = new THREE.Group();
+  g.name = `loot_${itemName}`;
+
+  // Subtle deterministic phase seed from itemName
+  let hash = 0;
+  for (let i = 0; i < itemName.length; i++) hash = (hash * 31 + itemName.charCodeAt(i)) | 0;
+  const tilt = ((Math.abs(hash) % 10) / 10) * 0.25;
+
+  const coreMat = new THREE.MeshStandardMaterial({
+    color: palette.core,
+    emissive: new THREE.Color(palette.glow),
+    emissiveIntensity: 2.6,
+    metalness: 0.3,
+    roughness: 0.14,
+  });
+  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.36, 0), coreMat);
+  gem.position.y = 0.95;
+  gem.rotation.z = tilt;
+  gem.castShadow = true;
+  g.add(gem);
+
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: palette.glow,
+    transparent: true,
+    opacity: 0.8,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.68, 0.045, 8, 28), ringMat);
+  ring.rotation.x = Math.PI * 0.5;
+  ring.position.y = 0.08;
+  g.add(ring);
+
+  const beamMat = new THREE.MeshBasicMaterial({
+    color: palette.glow,
+    transparent: true,
+    opacity: 0.22,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.42, 4.8, 12, 1, true), beamMat);
+  beam.position.y = 2.4;
+  g.add(beam);
+
+  return g;
+}
