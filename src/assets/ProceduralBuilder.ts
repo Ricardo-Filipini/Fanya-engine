@@ -426,6 +426,28 @@ function buildHumanoid(
         horn.rotation.z = -side * 0.58;
       }
     }
+  } else if (bp.archetype === 'mage') {
+    const face = addShadowMesh(headPivot, new THREE.SphereGeometry(0.145, 12, 10), mats.darkMetal);
+    face.position.y = 0.2;
+    const eyeGeo = new THREE.SphereGeometry(0.022, 8, 6);
+    for (const side of [-1, 1]) {
+      const eye = addShadowMesh(headPivot, eyeGeo, mats.emissive);
+      eye.position.set(side * 0.055, 0.21, 0.125);
+    }
+    const brim = addShadowMesh(headPivot, new THREE.CylinderGeometry(0.29, 0.33, 0.032, 16), mats.secondary);
+    brim.position.y = 0.31;
+    brim.rotation.x = -0.14;
+    const band = addShadowMesh(headPivot, new THREE.TorusGeometry(0.165, 0.022, 8, 16), mats.emissive);
+    band.rotation.x = Math.PI * 0.5 - 0.14;
+    band.position.y = 0.34;
+    const hatCone = addShadowMesh(headPivot, new THREE.ConeGeometry(0.17, 0.48, 12), mats.secondary);
+    hatCone.position.set(0, 0.54, -0.05);
+    hatCone.rotation.x = -0.34;
+    const robeSkirt = addShadowMesh(torso, new THREE.CylinderGeometry(0.22, 0.36, 0.72, 12, 1, true), mats.secondary);
+    robeSkirt.position.set(0, -0.38, 0);
+    const floatingOrb = addShadowMesh(torso, new THREE.OctahedronGeometry(0.075, 0), mats.emissive);
+    floatingOrb.position.set(-0.44, 0.62, 0.12);
+    parts.mage_orb = floatingOrb;
   } else {
     const helmPts = [
       new THREE.Vector2(0.01, 0),
@@ -1090,6 +1112,34 @@ function buildWeaponOrProp(
       const crescent = addShadowMesh(root, new THREE.TorusGeometry(0.24, 0.045, 6, 16, Math.PI), mats.emissive);
       crescent.position.set(0.08, 1.65, 0);
       crescent.rotation.z = -Math.PI * 0.5;
+      return;
+    }
+
+    if (idLow.includes('staff') || idLow.includes('cajado')) {
+      addShadowMesh(root, new THREE.CylinderGeometry(0.028, 0.038, 1.88, 10), mats.secondary).position.y = 0.9;
+      const collar = addShadowMesh(root, new THREE.CylinderGeometry(0.068, 0.042, 0.14, 10), mats.accent);
+      collar.position.y = 1.82;
+      const halo = addShadowMesh(root, new THREE.TorusGeometry(0.18, 0.024, 8, 20), mats.accent);
+      halo.position.y = 2.06;
+      const innerRing = addShadowMesh(root, new THREE.TorusGeometry(0.11, 0.016, 6, 16), mats.emissive);
+      innerRing.position.y = 2.06;
+      innerRing.rotation.y = Math.PI * 0.5;
+      addShadowMesh(root, new THREE.OctahedronGeometry(0.095, 0), mats.emissive).position.y = 2.06;
+      return;
+    }
+
+    if (idLow.includes('katana')) {
+      const curve = new THREE.QuadraticBezierCurve3(
+        new THREE.Vector3(0, 0.28, 0),
+        new THREE.Vector3(0.045, 0.92, 0),
+        new THREE.Vector3(0.16, 1.56, 0),
+      );
+      addShadowMesh(root, new THREE.TubeGeometry(curve, 14, 0.026, 6, false), mats.primary).scale.set(1.3, 1, 0.35);
+      addShadowMesh(root, new THREE.TubeGeometry(curve, 14, 0.015, 6, false), mats.emissive).position.set(0.018, 0, 0);
+      const tsuba = addShadowMesh(root, new THREE.CylinderGeometry(0.11, 0.11, 0.022, 16), mats.accent);
+      tsuba.position.y = 0.27;
+      addShadowMesh(root, new THREE.CylinderGeometry(0.026, 0.03, 0.28, 8), mats.secondary).position.y = 0.13;
+      addShadowMesh(root, new THREE.CylinderGeometry(0.033, 0.033, 0.035, 8), mats.accent).position.y = 0.0;
       return;
     }
 
