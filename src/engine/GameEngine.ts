@@ -479,6 +479,8 @@ export class GameEngine {
   private studioLastX = 0;
   private studioLastY = 0;
   private unsubRemoteReload: (() => void) | null = null;
+  private unsubRemoteCombat: (() => void) | null = null;
+  private replayingRemoteCombat = false;
   private uiActionHandlers: {
     onMenuToggle?: () => void;
     onToggleAiBar?: () => void;
@@ -611,6 +613,23 @@ export class GameEngine {
         );
       }
       const heroId = this.ecs.possessedEntityId;
+      if (
+        target &&
+        target.faction === 'enemies' &&
+        payload.sourceId === heroId &&
+        !this.replayingRemoteCombat &&
+        this.multiplayer.getRoomId()
+      ) {
+        this.multiplayer.broadcastCombatEvent({
+          targetBlueprintId: target.blueprintId,
+          targetName: target.name,
+          amount: Math.min(250, payload.amount),
+          element: payload.element,
+          x: target.transform.x,
+          y: target.transform.y,
+          z: target.transform.z,
+        });
+      }
       if (payload.isCrit && (payload.sourceId === heroId || payload.targetId === heroId)) {
         this.cameraShake = Math.min(1, this.cameraShake + 0.36);
         this.inputMap.rumble(0.8, 160);
@@ -665,6 +684,47 @@ export class GameEngine {
     this.multiplayer = new MultiplayerManager(this.signalBus, this.supabase);
     this.unsubRemoteReload = this.multiplayer.onRemoteHotReload((env, senderId, pos) => {
       void this.handleRemoteHotReload(env, senderId, pos);
+    });
+    this.unsubRemoteCombat = this.multiplayer.onRemoteCombatEvent((evt) => {
+      let best: EntityRecord | null = null;
+      let bestDistSq = 64; // within 8m
+      for (const e of this.ecs.getAllEntities()) {
+        if (e.faction !== 'enemies' || !e.stats?.alive) continue;
+        const dx = e.transform.x - evt.x;
+        const dz = e.transform.z - evt.z;
+        const distSq = dx * dx + dz * dz;
+        const matchBoost = evt.targetBlueprintId && e.blueprintId === evt.targetBlueprintId ? 0.25 : 1;
+        if (distSq * matchBoost < bestDistSq) {
+          bestDistSq = distSq * matchBoost;
+          best = e;
+        }
+      }
+      if (!best?.stats) return;
+      const dmg = Math.max(1, Math.min(250, Math.round(evt.amount)));
+      this.replayingRemoteCombat = true;
+      try {
+        best.stats.hp = Math.max(0, best.stats.hp - dmg);
+        best.elemental.hitFlash = 0.24;
+        this.tmpVecA.set(best.transform.x, best.transform.y + best.height * 0.55, best.transform.z);
+        this.vfx.spawnBurst(this.tmpVecA, evt.element, 12);
+        this.spawnCallout(
+          `+${dmg} Co-op`,
+          elementColor(evt.element),
+          false,
+          best.transform.x,
+          best.transform.y + best.height + 0.65,
+          best.transform.z,
+          0.95,
+        );
+        if (best.stats.hp <= 0) {
+          best.stats.alive = false;
+          best.stats.respawnTimer = 14;
+          this.ecs.worldLore.totalKills += 1;
+          this.sound.playHit(true);
+        }
+      } finally {
+        this.replayingRemoteCombat = false;
+      }
     });
 
     // 4. Wire Multi-Agent Orchestrator with atomic frame-barrier hot-reload
@@ -988,6 +1048,8 @@ export class GameEngine {
     }
     this.unsubRemoteReload?.();
     this.unsubRemoteReload = null;
+    this.unsubRemoteCombat?.();
+    this.unsubRemoteCombat = null;
 
     this.clearVisuals();
     this.clearPeerBeacons();

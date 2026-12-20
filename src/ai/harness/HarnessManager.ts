@@ -4,6 +4,9 @@ import skillCharacterRaw from '../../../skills/create-character-asset/SKILL.md?r
 import skillMountVehicleRaw from '../../../skills/create-mount-vehicle/SKILL.md?raw';
 import skillWorldBiomeRaw from '../../../skills/create-world-biome/SKILL.md?raw';
 import skillAbilityEventRaw from '../../../skills/create-ability-event/SKILL.md?raw';
+import skillBossEncounterRaw from '../../../skills/create-boss-encounter/SKILL.md?raw';
+import skillKitbashRaw from '../../../skills/kitbash-modular-character/SKILL.md?raw';
+import skillMobaAbilityRaw from '../../../skills/design-moba-ability/SKILL.md?raw';
 import {
   OkfNodeRecordSchema,
   SkillRecordSchema,
@@ -227,6 +230,9 @@ export class HarnessManager {
       [skillMountVehicleRaw, 'skill-create-mount-vehicle'],
       [skillWorldBiomeRaw, 'skill-create-world-biome'],
       [skillAbilityEventRaw, 'skill-create-ability-event'],
+      [skillBossEncounterRaw, 'skill-create-boss-encounter'],
+      [skillKitbashRaw, 'skill-kitbash-modular-character'],
+      [skillMobaAbilityRaw, 'skill-design-moba-ability'],
     ];
 
     for (const [raw, fallbackId] of skillEntries) {

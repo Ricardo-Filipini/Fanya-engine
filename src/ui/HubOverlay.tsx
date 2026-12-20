@@ -10,12 +10,16 @@ import {
   Upload,
 } from 'lucide-react';
 import type { BlueprintEnvelope, WorldBlueprint } from '../core/schemas';
+import type { PublicRoomSummary } from '../net/MultiplayerManager';
 
 export interface HubOverlayProps {
   worlds: BlueprintEnvelope[];
   activeWorldId: string;
   supabaseConfigured: boolean;
   storageMode: 'indexeddb' | 'memory';
+  publicRooms?: PublicRoomSummary[];
+  onJoinPublicRoom?: (roomId: string, worldId?: string) => void;
+  onCreatePublicRoom?: () => void;
   onPlayWorld: (worldId: string) => void;
   onForkWorld: (worldId: string) => void;
   onOpenStudio: () => void;
@@ -45,6 +49,9 @@ export function HubOverlay({
   activeWorldId,
   supabaseConfigured,
   storageMode,
+  publicRooms = [],
+  onJoinPublicRoom,
+  onCreatePublicRoom,
   onPlayWorld,
   onForkWorld,
   onOpenStudio,
@@ -94,7 +101,7 @@ export function HubOverlay({
         </div>
       </header>
 
-      {/* Bottom floating hero + 4 playable world cards leaving live 3D valley clear above */}
+      {/* Bottom floating hero + live lobby + 4 playable world cards leaving live 3D valley clear above */}
       <div className="hub-bottom">
         <div className="hub-hero fanya-interactive">
           <div className="hub-hero-copy">
@@ -143,6 +150,45 @@ export function HubOverlay({
             />
           </div>
         </div>
+
+        {/* Live Public Lobby Strip */}
+        {(onCreatePublicRoom || onJoinPublicRoom) && (
+          <section className="hub-lobby-bar glass-panel fanya-interactive" aria-label="Salas públicas ao vivo">
+            <div className="hub-lobby-label">
+              <span className="status-led status-led-on" aria-hidden="true" />
+              <span>Salas Ao Vivo</span>
+            </div>
+            <div className="hub-lobby-rooms">
+              {publicRooms.length > 0 ? (
+                publicRooms.slice(0, 4).map((room) => (
+                  <button
+                    key={room.roomId}
+                    type="button"
+                    className="chip chip-btn chip-cyan"
+                    onClick={() => onJoinPublicRoom?.(room.roomId, room.worldId)}
+                    title={`${room.worldName} • Host: ${room.hostName}`}
+                  >
+                    <span className="mono">{room.roomId}</span>
+                    <span>• {room.playerCount} online • Entrar</span>
+                  </button>
+                ))
+              ) : (
+                <span className="hub-lobby-empty">
+                  Nenhuma sala pública ativa — crie uma agora e compartilhe o link!
+                </span>
+              )}
+            </div>
+            {onCreatePublicRoom && (
+              <button
+                type="button"
+                className="btn btn-sm btn-teal"
+                onClick={onCreatePublicRoom}
+              >
+                Criar Sala Pública
+              </button>
+            )}
+          </section>
+        )}
 
         {/* Playable Worlds Shelf: 4-col grid on desktop, snap-scroll swipe row on mobile */}
         <section

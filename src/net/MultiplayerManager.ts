@@ -9,11 +9,33 @@ import {
   type MultiplayerStatePacket,
 } from '../core/schemas';
 
+import type { ElementType } from '../core/schemas';
+
 export type MultiplayerTransport = 'supabase' | 'local-channel';
 
 export interface MultiplayerProfile {
   displayName?: string;
   color?: string;
+}
+
+export interface PublicRoomSummary {
+  roomId: string;
+  worldId: string;
+  worldName: string;
+  hostName: string;
+  playerCount: number;
+  updatedAt: number;
+}
+
+export interface RemoteCombatEvent {
+  senderId: string;
+  targetBlueprintId: string;
+  targetName: string;
+  amount: number;
+  element: ElementType;
+  x: number;
+  y: number;
+  z: number;
 }
 
 export type LocalStateInput = Omit<
@@ -28,19 +50,26 @@ type HotReloadListener = (
   spawnPosition?: [number, number, number],
 ) => void;
 
+type CombatEventListener = (evt: RemoteCombatEvent) => void;
+
 interface WireMessage {
-  kind: 'state' | 'hot_reload' | 'leave';
+  kind: 'state' | 'hot_reload' | 'combat_event' | 'leave';
   senderId: string;
   packet?: unknown;
   envelope?: unknown;
   spawnPosition?: unknown;
+  combatEvent?: unknown;
 }
 
+const VALID_ELEMENTS = new Set<string>(['physical', 'fire', 'water', 'ice', 'lightning', 'solar', 'arcane']);
 const BROADCAST_INTERVAL_MS = 66; // ~15 Hz
 const PEER_STALE_MS = 6000;
 const PRUNE_INTERVAL_MS = 1500;
 const HOT_RELOAD_RATE_WINDOW_MS = 10_000;
 const HOT_RELOAD_RATE_MAX = 5;
+const COMBAT_RATE_WINDOW_MS = 1_000;
+const COMBAT_RATE_MAX = 20;
+const LOBBY_CHANNEL_NAME = 'fanya-lobby-v1';
 
 const PEER_PALETTE = ['#38bdf8', '#22d3ee', '#f59e0b', '#34d399', '#fb7185', '#a78bfa', '#f97316'];
 
@@ -72,6 +101,36 @@ function sanitizeSpawnPosition(raw: unknown): [number, number, number] | undefin
   ];
 }
 
+function sanitizeCombatEvent(raw: unknown, fallbackSender?: string): RemoteCombatEvent | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const senderId =
+    typeof obj.senderId === 'string' && obj.senderId.trim()
+      ? obj.senderId.trim().slice(0, 80)
+      : fallbackSender ?? '';
+  if (!senderId) return null;
+  const targetBlueprintId = typeof obj.targetBlueprintId === 'string' ? obj.targetBlueprintId.trim().slice(0, 120) : '';
+  const targetName = typeof obj.targetName === 'string' ? obj.targetName.trim().slice(0, 80) : '';
+  const amount = Number(obj.amount);
+  const x = Number(obj.x);
+  const y = Number(obj.y);
+  const z = Number(obj.z);
+  const element = typeof obj.element === 'string' && VALID_ELEMENTS.has(obj.element) ? (obj.element as ElementType) : 'physical';
+  if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+    return null;
+  }
+  return {
+    senderId,
+    targetBlueprintId,
+    targetName,
+    amount: Math.max(1, Math.min(250, amount)),
+    element,
+    x: Math.max(-500, Math.min(500, x)),
+    y: Math.max(-100, Math.min(300, y)),
+    z: Math.max(-500, Math.min(500, z)),
+  };
+}
+
 export class MultiplayerManager {
   private readonly clientId = generateClientId();
   private displayName = `Criador-${this.clientId.slice(-4).toUpperCase()}`;
@@ -81,11 +140,15 @@ export class MultiplayerManager {
 
   private peers = new Map<string, MultiplayerPeer>();
   private hotReloadHistory = new Map<string, number[]>();
+  private combatHistory = new Map<string, number[]>();
   private channel: BroadcastChannel | null = null;
   private realtimeChannel: RealtimeChannel | null = null;
+  private lobbyChannel: RealtimeChannel | null = null;
+  private pendingLobbyInfo: { roomId: string; worldId: string; worldName: string; hostName: string } | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private lastBroadcastTs = 0;
   private hotReloadListeners = new Set<HotReloadListener>();
+  private combatListeners = new Set<CombatEventListener>();
 
   constructor(
     private readonly signalBus: SignalBus,
@@ -115,6 +178,133 @@ export class MultiplayerManager {
     };
   }
 
+  onRemoteCombatEvent(listener: CombatEventListener): () => void {
+    this.combatListeners.add(listener);
+    return () => {
+      this.combatListeners.delete(listener);
+    };
+  }
+
+  subscribePublicLobby(onRooms: (rooms: PublicRoomSummary[]) => void): () => void {
+    const supaClient = this.supabase?.getClient() ?? null;
+    if (!supaClient) {
+      onRooms([]);
+      return () => {};
+    }
+
+    try {
+      const ch = supaClient.channel(LOBBY_CHANNEL_NAME, {
+        config: { presence: { key: this.clientId } },
+      });
+
+      const aggregate = () => {
+        const rawState = ch.presenceState() as Record<string, Array<Record<string, unknown>>>;
+        const grouped = new Map<string, PublicRoomSummary>();
+        for (const presences of Object.values(rawState)) {
+          for (const entry of presences) {
+            const roomId = typeof entry.roomId === 'string' ? entry.roomId.trim().slice(0, 48) : '';
+            if (!roomId) continue;
+            const worldId = typeof entry.worldId === 'string' ? entry.worldId : 'world_vale_reinos';
+            const worldName = typeof entry.worldName === 'string' ? entry.worldName : 'Vale dos Reinos';
+            const hostName = typeof entry.hostName === 'string' ? entry.hostName : 'Criador';
+            const updatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : Date.now();
+            const existing = grouped.get(roomId);
+            if (existing) {
+              existing.playerCount += 1;
+              if (updatedAt > existing.updatedAt) existing.updatedAt = updatedAt;
+            } else {
+              grouped.set(roomId, { roomId, worldId, worldName, hostName, playerCount: 1, updatedAt });
+            }
+          }
+        }
+        onRooms(Array.from(grouped.values()).sort((a, b) => b.playerCount - a.playerCount || b.updatedAt - a.updatedAt));
+      };
+
+      ch.on('presence', { event: 'sync' }, aggregate);
+      ch.on('presence', { event: 'join' }, aggregate);
+      ch.on('presence', { event: 'leave' }, aggregate);
+      ch.subscribe((status) => {
+        if (status === 'SUBSCRIBED' && this.pendingLobbyInfo) {
+          void ch.track({ ...this.pendingLobbyInfo, updatedAt: Date.now() });
+        }
+      });
+      this.lobbyChannel = ch;
+
+      return () => {
+        if (this.lobbyChannel === ch) {
+          this.lobbyChannel = null;
+        }
+        void ch.untrack().catch(() => {});
+        void supaClient.removeChannel(ch).catch(() => {});
+      };
+    } catch {
+      onRooms([]);
+      return () => {};
+    }
+  }
+
+  announceRoomInLobby(info: { roomId: string; worldId: string; worldName: string; hostName: string }): void {
+    this.pendingLobbyInfo = {
+      roomId: info.roomId.trim().slice(0, 48),
+      worldId: info.worldId.slice(0, 120),
+      worldName: info.worldName.slice(0, 80),
+      hostName: info.hostName.slice(0, 48),
+    };
+    if (this.lobbyChannel) {
+      void this.lobbyChannel.track({ ...this.pendingLobbyInfo, updatedAt: Date.now() }).catch(() => {});
+    }
+  }
+
+  private checkCombatRateLimit(senderId: string): boolean {
+    const now = Date.now();
+    const cutoff = now - COMBAT_RATE_WINDOW_MS;
+    const recent = (this.combatHistory.get(senderId) ?? []).filter((ts) => ts >= cutoff);
+    if (recent.length >= COMBAT_RATE_MAX) {
+      this.combatHistory.set(senderId, recent);
+      return false;
+    }
+    recent.push(now);
+    this.combatHistory.set(senderId, recent);
+    return true;
+  }
+
+  private handleIncomingCombatEvent(raw: unknown, fallbackSender?: string): void {
+    const evt = sanitizeCombatEvent(raw, fallbackSender);
+    if (!evt || evt.senderId === this.clientId) return;
+    if (!this.checkCombatRateLimit(evt.senderId)) return;
+    for (const listener of this.combatListeners) {
+      listener(evt);
+    }
+  }
+
+  /** Exposed for tests and direct local simulation of sanitized incoming combat payloads. */
+  ingestRemoteCombatEvent(raw: unknown): boolean {
+    const evt = sanitizeCombatEvent(raw);
+    if (!evt || evt.senderId === this.clientId) return false;
+    if (!this.checkCombatRateLimit(evt.senderId)) return false;
+    for (const listener of this.combatListeners) {
+      listener(evt);
+    }
+    return true;
+  }
+
+  broadcastCombatEvent(evt: Omit<RemoteCombatEvent, 'senderId'>): void {
+    if (!this.roomId) return;
+    const sanitized = sanitizeCombatEvent({ ...evt, senderId: this.clientId });
+    if (!sanitized) return;
+
+    if (this.transport === 'supabase' && this.realtimeChannel) {
+      void this.realtimeChannel.send({
+        type: 'broadcast',
+        event: 'combat_event',
+        payload: sanitized,
+      });
+    } else if (this.channel) {
+      const msg: WireMessage = { kind: 'combat_event', senderId: this.clientId, combatEvent: sanitized };
+      this.channel.postMessage(msg);
+    }
+  }
+
   async joinRoom(
     roomId: string,
     profile?: MultiplayerProfile,
@@ -132,6 +322,7 @@ export class MultiplayerManager {
     this.roomId = cleanRoom;
     this.peers.clear();
     this.hotReloadHistory.clear();
+    this.combatHistory.clear();
     this.peers.set(this.clientId, {
       clientId: this.clientId,
       displayName: this.displayName,
@@ -165,9 +356,14 @@ export class MultiplayerManager {
           this.handleIncomingHotReload(payload);
         });
 
+        rt.on('broadcast', { event: 'combat_event' }, ({ payload }) => {
+          this.handleIncomingCombatEvent(payload);
+        });
+
         rt.on('presence', { event: 'leave' }, ({ key }) => {
           if (typeof key === 'string' && key !== this.clientId) {
             this.hotReloadHistory.delete(key);
+            this.combatHistory.delete(key);
             if (this.peers.delete(key)) {
               this.emitPeers();
             }
@@ -216,8 +412,11 @@ export class MultiplayerManager {
         this.handleIncomingState(msg.packet);
       } else if (msg.kind === 'hot_reload') {
         this.handleIncomingHotReload(msg);
+      } else if (msg.kind === 'combat_event') {
+        this.handleIncomingCombatEvent(msg.combatEvent, msg.senderId);
       } else if (msg.kind === 'leave') {
         this.hotReloadHistory.delete(msg.senderId);
+        this.combatHistory.delete(msg.senderId);
         if (this.peers.delete(msg.senderId)) {
           this.emitPeers();
         }
@@ -421,12 +620,25 @@ export class MultiplayerManager {
     }
 
     this.roomId = null;
+    this.pendingLobbyInfo = null;
+    if (this.lobbyChannel) {
+      void this.lobbyChannel.untrack().catch(() => {});
+    }
     this.peers.clear();
     this.hotReloadHistory.clear();
+    this.combatHistory.clear();
   }
 
   dispose(): void {
     void this.leaveRoom();
+    if (this.lobbyChannel) {
+      const lch = this.lobbyChannel;
+      this.lobbyChannel = null;
+      const client = this.supabase?.getClient();
+      void lch.untrack().catch(() => {});
+      if (client) void client.removeChannel(lch).catch(() => {});
+    }
     this.hotReloadListeners.clear();
+    this.combatListeners.clear();
   }
 }

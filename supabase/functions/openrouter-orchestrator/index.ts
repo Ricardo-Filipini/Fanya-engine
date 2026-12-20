@@ -32,10 +32,10 @@ const DEFAULT_MODELS: Record<OpenRouterRole, string> = {
 };
 
 const FALLBACK_MODELS: Record<OpenRouterRole, string[]> = {
-  orchestrator: ['nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free'],
-  fast: ['google/gemma-4-26b-a4b-it:free', 'liquid/lfm-3-1.7b:free'],
-  vision: ['google/gemma-4-31b-it:free'],
-  validator: ['google/gemma-4-31b-it:free', 'liquid/lfm-3-1.7b:free'],
+  orchestrator: ['nvidia/nemotron-3-ultra-550b-a55b:free', 'recursive/flint-v1.1:free', 'google/gemma-4-31b-it:free'],
+  fast: ['recursive/flint-v1.1:free', 'z-ai/glm-5.3:free', 'google/gemma-4-26b-a4b-it:free', 'liquid/lfm-3-1.7b:free'],
+  vision: ['google/gemma-4-31b-it:free', 'z-ai/glm-5.3:free'],
+  validator: ['z-ai/glm-5.3:free', 'google/gemma-4-31b-it:free', 'liquid/lfm-3-1.7b:free'],
 };
 
 const ALLOWED_MODELS = new Set<string>([
@@ -272,8 +272,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   const maxTokens =
     typeof payload.maxTokens === 'number' && Number.isFinite(payload.maxTokens)
-      ? Math.round(clamp(payload.maxTokens, 128, 3200))
-      : 1800;
+      ? Math.round(clamp(payload.maxTokens, 128, 4096))
+      : 2200;
 
   let imageDataUrl: string | undefined;
   if (typeof payload.imageDataUrl === 'string' && payload.imageDataUrl.trim()) {
@@ -294,13 +294,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
       ]
     : user;
 
-  const candidateModels = [model, ...FALLBACK_MODELS[role].filter((m) => m !== model)].slice(0, 2);
+  const candidateModels = [model, ...FALLBACK_MODELS[role].filter((m) => m !== model)].slice(0, 4);
+  const deadline = Date.now() + 30_000;
   let lastStatus = 502;
   let lastMessage =
     'Falha ao processar solicitação nos modelos de IA. Se usar modelos :free, verifique limite diário ou opt-in de privacidade no painel do OpenRouter.';
   let lastUpstreamCode: number | string | undefined;
 
   for (let attempt = 0; attempt < candidateModels.length; attempt++) {
+    const remainingMs = deadline - Date.now();
+    if (attempt > 0 && remainingMs < 3_000) {
+      break;
+    }
     const usedModel = candidateModels[attempt];
     const upstreamBody: Record<string, unknown> = {
       model: usedModel,
@@ -316,8 +321,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
       upstreamBody.response_format = { type: 'json_object' };
     }
 
+    const attemptTimeoutMs = Math.min(14_000, Math.max(4_000, remainingMs));
     const upstreamController = new AbortController();
-    const timeout = setTimeout(() => upstreamController.abort(), 22_000);
+    const timeout = setTimeout(() => upstreamController.abort(), attemptTimeoutMs);
 
     try {
       const upstream = await fetch(OPENROUTER_URL, {
@@ -397,7 +403,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       console.error('OpenRouter request exception', { isAbort, usedModel, role, authMode, attempt });
       lastStatus = isAbort ? 504 : 502;
       lastMessage = isAbort
-        ? 'Timeout ao chamar provedor de IA (limite de 22s por tentativa).'
+        ? 'Timeout ao chamar provedor de IA (limite de 14s por tentativa / 30s total).'
         : 'Falha de conexão com o provedor OpenRouter. Em modelos :free, confira o opt-in de privacidade e limite diário.';
       if (!isAbort && attempt + 1 < candidateModels.length) {
         continue;

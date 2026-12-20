@@ -25,7 +25,7 @@ import {
   type GlbErrorRecord,
   type StudioViewMode,
 } from './engine/GameEngine';
-import type { MultiplayerTransport } from './net/MultiplayerManager';
+import type { MultiplayerTransport, PublicRoomSummary } from './net/MultiplayerManager';
 import type { QualityTierSetting } from './render/RendererBootstrap';
 import { AiCreatorBar, type AiAttachmentDraft } from './ui/AiCreatorBar';
 import { CombatOverlay } from './ui/CombatOverlay';
@@ -139,6 +139,7 @@ export function App() {
   const [mpRoomId, setMpRoomId] = useState<string | null>(null);
   const [mpTransport, setMpTransport] = useState<MultiplayerTransport>('local-channel');
   const [mpPeers, setMpPeers] = useState<MultiplayerPeer[]>([]);
+  const [publicRooms, setPublicRooms] = useState<PublicRoomSummary[]>([]);
   const [orConfig, setOrConfig] = useState<OpenRouterConfig>(DEFAULT_OR_CONFIG);
   const [supaUrl, setSupaUrl] = useState('');
   const [supaKey, setSupaKey] = useState('');
@@ -420,6 +421,13 @@ export function App() {
       syncEngineData(engine);
       setProactiveSuggestion(engine.orchestrator.generateProactiveSuggestion(engine.getHudState().activeWorldId));
 
+      const unsubLobby = engine.multiplayer.subscribePublicLobby((rooms) => {
+        if (!cancelled && engineRef.current === engine) {
+          setPublicRooms(rooms);
+        }
+      });
+      unsubs.push(unsubLobby);
+
       // Support shareable ?room=<id>&play=1 links
       if (typeof window !== 'undefined') {
         const params = new URLSearchParams(window.location.search);
@@ -432,6 +440,13 @@ export function App() {
         if (roomParam && /^[a-zA-Z0-9_-]{2,48}$/.test(roomParam)) {
           void engine.multiplayer.joinRoom(roomParam, { displayName: 'Criador' }).then((res) => {
             if (cancelled || engineRef.current !== engine) return;
+            const currentHud = engine.getHudState();
+            engine.multiplayer.announceRoomInLobby({
+              roomId: res.roomId,
+              worldId: currentHud.activeWorldId,
+              worldName: currentHud.activeWorldName,
+              hostName: 'Criador',
+            });
             setMpRoomId(res.roomId);
             setMpTransport(res.transport);
             setMpPeers([...engine.multiplayer.getPeers()]);
@@ -763,6 +778,13 @@ export function App() {
     const engine = engineRef.current;
     if (!engine) return;
     const res = await engine.multiplayer.joinRoom(roomId, { displayName });
+    const currentHud = engine.getHudState();
+    engine.multiplayer.announceRoomInLobby({
+      roomId: res.roomId,
+      worldId: currentHud.activeWorldId,
+      worldName: currentHud.activeWorldName,
+      hostName: displayName || 'Criador',
+    });
     setMpRoomId(res.roomId);
     setMpTransport(res.transport);
     setMpPeers([...engine.multiplayer.getPeers()]);
@@ -847,6 +869,49 @@ export function App() {
           activeWorldId={hud.activeWorldId}
           supabaseConfigured={hud.supabaseConfigured}
           storageMode={hud.storageMode}
+          publicRooms={publicRooms}
+          onJoinPublicRoom={(roomId, worldId) => {
+            const engine = engineRef.current;
+            if (!engine) return;
+            if (worldId && engine.registry.getWorld(worldId)) {
+              engine.loadWorld(worldId);
+            }
+            engine.setMode('play');
+            setHud(engine.getHudState());
+            void handleJoinRoom(roomId, authUser?.displayName || 'Criador').then(() => {
+              pushToast({
+                id: `join_pub_${Date.now()}`,
+                level: 'info',
+                title: `Você entrou na sala ${roomId}`,
+              });
+            });
+          }}
+          onCreatePublicRoom={() => {
+            const engine = engineRef.current;
+            if (!engine) return;
+            const newRoom = `sala-${Math.random().toString(36).slice(2, 6)}`;
+            engine.setMode('play');
+            setHud(engine.getHudState());
+            void handleJoinRoom(newRoom, authUser?.displayName || 'Criador').then(async () => {
+              const url = `${window.location.origin}/?room=${encodeURIComponent(newRoom)}&play=1`;
+              try {
+                await navigator.clipboard.writeText(url);
+                pushToast({
+                  id: `new_pub_${Date.now()}`,
+                  level: 'success',
+                  title: `Sala ${newRoom} criada!`,
+                  detail: 'Link copiado para compartilhar.',
+                });
+              } catch {
+                pushToast({
+                  id: `new_pub_${Date.now()}`,
+                  level: 'success',
+                  title: `Sala ${newRoom} criada!`,
+                  detail: url,
+                });
+              }
+            });
+          }}
           onPlayWorld={handlePlayWorld}
           onForkWorld={handleForkWorld}
           onOpenStudio={() => handleOpenStudio()}

@@ -258,6 +258,7 @@ export class OpenRouterClient {
   private config: OpenRouterConfig;
   private cache = new Map<string, CacheEntry>();
   private lastError: string | null = null;
+  private lastUsedModel: string | null = null;
 
   constructor(initial?: Partial<OpenRouterConfig>) {
     const edgeUrl = deriveDefaultEdgeUrl();
@@ -338,19 +339,21 @@ export class OpenRouterClient {
     }
 
     const model = this.config.fastModel;
+    this.lastUsedModel = null;
     try {
       await this.chatJson<{ ok?: boolean }>(
         'fast',
         'Respond strictly with JSON: {"ok":true}',
         'ping',
         undefined,
-        { bypassCache: true, maxTokens: 32, temperature: 0 },
+        { bypassCache: true, maxTokens: 160, temperature: 0 },
       );
+      const respondingModel = this.lastUsedModel ?? model;
       return {
         ok: true,
         mode,
-        model,
-        message: `IA na nuvem conectada e respondendo (${model}).`,
+        model: respondingModel,
+        message: `IA na nuvem conectada e respondendo (${respondingModel}).`,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -504,7 +507,7 @@ export class OpenRouterClient {
           user,
           imageDataUrl,
           temperature: options?.temperature ?? 0.35,
-          maxTokens: options?.maxTokens ?? 1800,
+          maxTokens: options?.maxTokens ?? 2400,
         }),
       });
 
@@ -514,9 +517,11 @@ export class OpenRouterClient {
       }
 
       const data = (await response.json()) as {
+        model?: string;
         content?: string;
         choices?: Array<{ message?: { content?: string } }>;
       };
+      this.lastUsedModel = typeof data.model === 'string' && data.model.trim() ? data.model.trim() : model;
       const content = data.content ?? data.choices?.[0]?.message?.content;
       if (typeof content !== 'string') {
         throw new Error('Resposta inesperada da Edge Function OpenRouter.');
@@ -548,7 +553,7 @@ export class OpenRouterClient {
       const bodyPayload: Record<string, unknown> = {
         model,
         temperature: options?.temperature ?? 0.35,
-        max_tokens: options?.maxTokens ?? 1800,
+        max_tokens: options?.maxTokens ?? 2400,
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: userContent },

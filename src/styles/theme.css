@@ -633,6 +633,40 @@ input[type='range'].fanya-range:focus-visible {
   gap: 8px;
 }
 
+/* Live Public Lobby Strip */
+.hub-lobby-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: var(--radius-md);
+}
+
+.hub-lobby-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #e2e8f0;
+  white-space: nowrap;
+}
+
+.hub-lobby-rooms {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hub-lobby-empty {
+  font-size: 0.72rem;
+  color: var(--ink-muted);
+}
+
 /* World Cards Shelf: 4-col grid on desktop, snap-scroll swipe row on mobile */
 .hub-worlds-scroller {
   display: grid;

@@ -12,6 +12,7 @@ import { HarnessManager } from '../src/ai/harness/HarnessManager';
 import { ValidatorAgent } from '../src/ai/agents/ValidatorAgent';
 import { OrchestratorAgent } from '../src/ai/agents/OrchestratorAgent';
 import { SignalBus } from '../src/core/SignalBus';
+import { OpenRouterClient } from '../src/ai/providers/OpenRouterClient';
 import { sampleTerrainHeight, sampleWaterHeight, sampleZone } from '../src/physics/TerrainHeightfield';
 
 describe('Core ECS & Snapshot/Rollback', () => {
@@ -281,6 +282,7 @@ describe('Harness, Zero-Context Validator & OrchestratorAgent', () => {
       registry,
       signalBus,
       harness,
+      openRouter: new OpenRouterClient({ apiKey: '', edgeFunctionUrl: '' }),
       onApplyArtifact: (artifacts, trace) => {
         applied.push(trace.prompt);
         for (const art of artifacts) {
@@ -661,6 +663,7 @@ describe('V2 Fast-Path Reuse, Giant Robot, Kitbash & MOBA Aim Shapes', () => {
       registry,
       signalBus,
       harness,
+      openRouter: new OpenRouterClient({ apiKey: '', edgeFunctionUrl: '' }),
       onApplyArtifact: (artifacts) => {
         for (const art of artifacts) {
           if (art.envelope) registry.register(art.envelope);
@@ -940,5 +943,67 @@ describe('V2 OpenRouter Free Stack, PT-BR Retargeter & ExternalCatalogLoader', (
     visual.dispose();
 
     expect(() => clearGlbCaches()).not.toThrow();
+  });
+});
+
+describe('V3 RSI Skills, Expanded CC0 Cast & Co-op Combat Sync', () => {
+  it('loads all 7 builtin RSI skills and selects the 3 new V3 skills for matching prompts', () => {
+    const harness = new HarnessManager();
+    const skills = harness.getSkills();
+    expect(skills.length).toBeGreaterThanOrEqual(7);
+    const ids = skills.map((s) => s.id);
+    expect(ids).toContain('skill-create-boss-encounter');
+    expect(ids).toContain('skill-kitbash-modular-character');
+    expect(ids).toContain('skill-design-moba-ability');
+
+    const bossCtx = harness.selectContextForTask('criar chefao dragao raid epica');
+    expect(bossCtx.skills.map((s) => s.id)).toContain('skill-create-boss-encounter');
+
+    const kitbashCtx = harness.selectContextForTask('kitbash misturar personagem com asas e coroa');
+    expect(kitbashCtx.skills.map((s) => s.id)).toContain('skill-kitbash-modular-character');
+
+    const mobaCtx = harness.selectContextForTask('criar habilidade moba chuva de meteoros');
+    expect(mobaCtx.skills.map((s) => s.id)).toContain('skill-design-moba-ability');
+  });
+
+  it('registers all new CC0 heroes, weapons, vehicles, and MOBA abilities cleanly', () => {
+    const registry = new BlueprintRegistry();
+    registry.registerMany(buildSeedCatalog(), { asSeed: true });
+    for (const id of [
+      'pl_valkyrie_solar',
+      'pl_paladin_frost',
+      'pl_necromancer_lord',
+      'pl_pirate_captain',
+      'pl_cyber_samurai',
+      'pl_skeleton_assassin',
+      'item_cc0_greatsword',
+      'item_cc0_crossbow',
+      'item_cc0_twin_dagger',
+      'veh_cc0_taxi',
+      'veh_cc0_hatchback',
+      'veh_cc0_space_truck',
+      'ab_void_vortex',
+      'ab_shield_aegis',
+      'ab_blink_strike',
+    ]) {
+      expect(registry.get(id)).toBeDefined();
+    }
+  });
+
+  it('clamps extreme remote co-op combat damage and rejects malformed payloads', async () => {
+    const { MultiplayerManager } = await import('../src/net/MultiplayerManager');
+    const mp = new MultiplayerManager(new SignalBus());
+    const received: Array<{ amount: number; element: string }> = [];
+    mp.onRemoteCombatEvent((evt) => {
+      received.push({ amount: evt.amount, element: evt.element });
+    });
+
+    expect(mp.ingestRemoteCombatEvent(null)).toBe(false);
+    expect(mp.ingestRemoteCombatEvent({ senderId: 'other', amount: -5, x: 0, y: 0, z: 0 })).toBe(false);
+    expect(mp.ingestRemoteCombatEvent({ senderId: 'other', amount: 99999, element: 'lightning', x: 5, y: 3, z: 2 })).toBe(true);
+    expect(received).toHaveLength(1);
+    expect(received[0].amount).toBe(250);
+    expect(received[0].element).toBe('lightning');
+    mp.dispose();
   });
 });
