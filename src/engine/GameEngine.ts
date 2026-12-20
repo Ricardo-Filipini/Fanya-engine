@@ -9,7 +9,9 @@ import {
   type ObservationVector,
 } from '../ai/tier2/DecisionModelRuntime';
 import { AnimationSystem } from '../assets/AnimationSystem';
-import { GlbImporter, instantiateFromBuffer } from '../assets/GlbImporter';
+import { retargetClipsToSkeleton } from '../assets/AnimationRetargeter';
+import { SHARED_HUMANOID_ANIM_LIBRARY } from '../assets/curatedCatalog';
+import { GlbImporter, instantiateFromBuffer, loadAnimationLibrary, loadGlbFromUrl } from '../assets/GlbImporter';
 import {
   buildItemVisual,
   buildLootBeacon,
@@ -19,12 +21,13 @@ import {
 import { StudioSceneManager } from '../assets/StudioSceneManager';
 import { SoundSynth } from '../audio/SoundSynth';
 import { StoragePersistence } from '../backend/StoragePersistence';
-import { SupabaseService } from '../backend/SupabaseService';
+import { SupabaseService, type TelemetryEventType } from '../backend/SupabaseService';
 import { ATMOSPHERE_PRESETS } from '../core/atmospherePresets';
 import { BlueprintRegistry } from '../core/BlueprintRegistry';
 import { EcsWorld, type EntityRecord } from '../core/ecs/EcsWorld';
 import {
   type AiJobTrace,
+  type AnimationLibraryRecord,
   type AnimationState,
   type AtmospherePreset,
   type BlueprintEnvelope,
@@ -33,6 +36,7 @@ import {
   type ItemBlueprint,
   type PbrMaterialSpec,
   type PlayerBlueprint,
+  type RigProfileRecord,
   type ScenarioBlueprint,
   type SocketName,
   type Tier2DecisionTelemetry,
@@ -49,6 +53,7 @@ import { PhysicsWorld, type PhysicsEntityInput } from '../physics/PhysicsWorld';
 import { sampleTerrainHeight, sampleZone, type WorldZone } from '../physics/TerrainHeightfield';
 import { EventEngine, type ActiveEventState } from '../rules/EventEngine';
 import { isHostileFaction, RuleEngine } from '../rules/RuleEngine';
+import { AimTelegraph } from '../render/AimTelegraph';
 import { RendererBootstrap, type QualityTierSetting } from '../render/RendererBootstrap';
 import { SkyOceanEnvironment } from '../render/SkyOceanEnvironment';
 import { VfxPool } from '../render/VfxPool';
@@ -154,11 +159,33 @@ export interface EngineHudState {
   radar: RadarState;
 }
 
+export type StudioViewMode = 'inspect' | 'arena';
+
+export interface GlbErrorRecord {
+  fileName: string;
+  message: string;
+  at: number;
+}
+
+export interface StudioContextPayload {
+  blueprintId?: string;
+  selectedPart?: string;
+}
+
+interface TelemetryBufferEntry {
+  ts: number;
+  eventType: TelemetryEventType;
+  severity: 'info' | 'warn' | 'error';
+  summary: string;
+  payload?: Record<string, unknown>;
+}
+
 interface EntityVisualSlot {
   asset?: BuiltAsset;
   lootGroup?: THREE.Group;
   blueprintId: string;
   lastRotY: number;
+  attachedToParentId?: string | null;
 }
 
 interface PendingHotReload {
@@ -169,6 +196,81 @@ interface PendingHotReload {
 }
 
 const DEFAULT_WORLD_ID = 'world_vale_reinos';
+const MAX_TELEMETRY_BUFFER = 120;
+const CLOSED_COCKPIT_CLASSES = new Set<string>(['car', 'tank', 'spaceship', 'plane', 'mech']);
+
+const DEFAULT_RIG_PROFILES: RigProfileRecord[] = [
+  {
+    id: 'humanoid_kaykit',
+    name: 'Humanoide KayKit CC0 (54 clips)',
+    archetypeFamily: 'humanoid',
+    boneAliases: {},
+    defaultSockets: ['hand_right_socket', 'hand_left_socket', 'head_socket', 'chest_socket', 'back_socket'],
+    description: 'Esqueleto padrão compatível com os 9 heróis e 54 animações compartilhadas CC0.',
+    license: 'CC0',
+  },
+  {
+    id: 'humanoid_v1',
+    name: 'Humanoide Procedural V1',
+    archetypeFamily: 'humanoid',
+    boneAliases: {},
+    defaultSockets: ['hand_right_socket', 'hand_left_socket', 'head_socket', 'chest_socket', 'back_socket'],
+    description: 'Rig articulado nativo com sockets de arma, escudo, capa e aura.',
+    license: 'CC0',
+  },
+  {
+    id: 'quadruped_v1',
+    name: 'Quadrúpede Montável',
+    archetypeFamily: 'quadruped',
+    boneAliases: {},
+    defaultSockets: ['saddle_socket', 'head_socket'],
+    description: 'Rig para cavalos, lobos e criaturas montáveis com galope.',
+    license: 'CC0',
+  },
+  {
+    id: 'winged_v1',
+    name: 'Alado / Dragão',
+    archetypeFamily: 'winged',
+    boneAliases: {},
+    defaultSockets: ['saddle_socket', 'head_socket'],
+    description: 'Rig voador com batimento de asas e cauda articulada.',
+    license: 'CC0',
+  },
+  {
+    id: 'vehicle_wheel_v1',
+    name: 'Veículo Terrestre',
+    archetypeFamily: 'vehicle',
+    boneAliases: {},
+    defaultSockets: ['pilot_socket'],
+    description: 'Rig com rodas esterçáveis e suspensão (carro, moto, tanque).',
+    license: 'CC0',
+  },
+];
+
+const DEFAULT_ANIM_LIBRARIES: AnimationLibraryRecord[] = [
+  {
+    id: SHARED_HUMANOID_ANIM_LIBRARY.id,
+    name: 'KayKit Humanoid Shared Library (54 clips)',
+    rigId: SHARED_HUMANOID_ANIM_LIBRARY.rigId,
+    glbUrl: SHARED_HUMANOID_ANIM_LIBRARY.glbUrl,
+    clips: [...SHARED_HUMANOID_ANIM_LIBRARY.clips],
+    stateMapping: {
+      idle: 'Idle',
+      walk: 'Walking_A',
+      run: 'Running_A',
+      jump: 'Jump_Full_Short',
+      primary_attack: '1H_Melee_Attack_Slice_Horizontal',
+      heavy_attack: '2H_Melee_Attack_Spin',
+      ranged_shoot: '2H_Ranged_Shoot',
+      cast_spell: 'Spellcast_Shoot',
+      dodge_dash: 'Dodge_Forward',
+      hit_react: 'Hit_A',
+      death: 'Death_A',
+    },
+    rootMotionStripped: true,
+    license: 'CC0',
+  },
+];
 
 function normalizeAngle(a: number): number {
   let out = a;
@@ -215,7 +317,9 @@ function disposeMaterialTextures(mat: THREE.Material): void {
 function disposeObjectTree(root: THREE.Object3D, disposeTextures = false): void {
   root.traverse((obj) => {
     if (obj instanceof THREE.Mesh) {
-      obj.geometry.dispose();
+      if (!obj.geometry.userData?.sharedGlb) {
+        obj.geometry.dispose();
+      }
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const m of mats) {
         if (disposeTextures) disposeMaterialTextures(m);
@@ -223,6 +327,19 @@ function disposeObjectTree(root: THREE.Object3D, disposeTextures = false): void 
       }
     }
   });
+}
+
+function elementToHex(el: ElementType): string {
+  switch (el) {
+    case 'fire': return '#fb923c';
+    case 'water': return '#38bdf8';
+    case 'ice': return '#7dd3fc';
+    case 'lightning': return '#22d3ee';
+    case 'solar': return '#fbbf24';
+    case 'shadow': return '#c084fc';
+    case 'arcane': return '#a78bfa';
+    case 'physical': return '#f8fafc';
+  }
 }
 
 function mapAttachmentInput(
@@ -256,6 +373,7 @@ export class GameEngine {
   readonly inputMap = new InputMap();
   readonly renderer = new RendererBootstrap();
   readonly vfx = new VfxPool();
+  readonly aimTelegraph = new AimTelegraph();
   readonly animationSystem = new AnimationSystem();
   readonly glbImporter = new GlbImporter();
   readonly studioManager = new StudioSceneManager();
@@ -269,15 +387,46 @@ export class GameEngine {
   readonly eventEngine: EventEngine;
   readonly orchestrator: OrchestratorAgent;
 
+  private readonly sessionId = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   private worldScene = new THREE.Scene();
   private worldCamera = new THREE.PerspectiveCamera(56, 16 / 9, 0.25, 950);
   private env: SkyOceanEnvironment;
   private entityVisuals = new Map<string, EntityVisualSlot>();
-  private glbRoots = new Map<string, { root: THREE.Group; animations: THREE.AnimationClip[] }>();
+  private glbRoots = new Map<string, { root: THREE.Group; animations: THREE.AnimationClip[]; hasSkeleton?: boolean }>();
+  private glbUrlLoadInFlight = new Set<string>();
+  private sharedHumanoidClips: THREE.AnimationClip[] = [];
+  private sharedAnimPreloadStarted = false;
   private peerBeacons = new Map<string, THREE.Group>();
   private activeProjectileIds = new Set<string>();
   private pendingHotReloads: PendingHotReload[] = [];
   private remoteReloadHistory = new Map<string, number[]>();
+
+  private rigProfiles: RigProfileRecord[] = [...DEFAULT_RIG_PROFILES];
+  private animationLibraries: AnimationLibraryRecord[] = [...DEFAULT_ANIM_LIBRARIES];
+  private telemetryBuffer: TelemetryBufferEntry[] = [];
+  private lastGlbError: GlbErrorRecord | null = null;
+
+  // Ability aiming state (MOBA hold/release telegraph)
+  private activeAimAbilityId: string | null = null;
+  private aimDirX = 0;
+  private aimDirZ = -1;
+  private aimTargetPoint = new THREE.Vector3();
+  private aimRaycaster = new THREE.Raycaster();
+  private aimNdc = new THREE.Vector2();
+  private aimGroundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+  // Studio V2 arena state
+  private studioViewMode: StudioViewMode = 'inspect';
+  private studioArenaPos = new THREE.Vector3(0, 0.04, 0);
+  private studioArenaRotY = 0;
+  private studioArenaVy = 0;
+  private studioArenaDashTimer = 0;
+  private studioArenaAnimTimer = 0;
+  private studioArenaAnimState: AnimationState = 'idle';
+  private studioSelectedPart: string | null = null;
+  private studioMountGroup: THREE.Group | null = null;
+  private studioDummyGroup: THREE.Group | null = null;
+  private studioDummyHitFlash = 0;
 
   private container: HTMLElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
@@ -347,6 +496,19 @@ export class GameEngine {
   }> = [];
   private calloutSeq = 0;
 
+  private readonly handleWindowError = (ev: ErrorEvent): void => {
+    this.recordTelemetry('client_error', 'error', ev.message || 'Runtime error', {
+      filename: ev.filename,
+      lineno: ev.lineno,
+      colno: ev.colno,
+    });
+  };
+
+  private readonly handleUnhandledRejection = (ev: PromiseRejectionEvent): void => {
+    const msg = ev.reason instanceof Error ? ev.reason.message : String(ev.reason);
+    this.recordTelemetry('client_error', 'error', `Unhandled promise rejection: ${msg}`);
+  };
+
   constructor() {
     // 1. Seed catalog synchronously with seed protection so remote peers cannot overwrite base IDs
     this.registry.registerMany(buildSeedCatalog(), { asSeed: true });
@@ -374,6 +536,7 @@ export class GameEngine {
     this.worldScene.name = 'FanyaWorldScene';
     this.worldScene.add(this.env.group);
     this.worldScene.add(this.vfx.group);
+    this.worldScene.add(this.aimTelegraph.getObject());
     this.worldScene.fog = this.env.getFog();
 
     this.eventEngine = new EventEngine(this.ecs, this.registry, this.signalBus, {
@@ -400,6 +563,23 @@ export class GameEngine {
           this.vfx.spawnBurst(this.tmpVecA, element, Math.min(36, Math.round(10 + (radius ?? 3) * 2)));
         }
       },
+      onMeteorStrike: (x, y, z, radius, element, count) => {
+        this.tmpVecA.set(x, y, z);
+        this.vfx.spawnMeteorStrike(this.tmpVecA, radius, elementToHex(element), count);
+        this.cameraShake = Math.min(1, this.cameraShake + 0.45);
+        this.inputMap.rumble(0.75, 160);
+      },
+      onLaserBeam: (ox, oy, oz, dx, dy, dz, length, width, element) => {
+        this.tmpVecA.set(ox, oy, oz);
+        this.tmpVecB.set(dx, dy, dz);
+        this.vfx.spawnLaserBeam(this.tmpVecA, this.tmpVecB, length, width, elementToHex(element));
+        this.cameraShake = Math.min(1, this.cameraShake + 0.32);
+        this.inputMap.rumble(0.55, 120);
+      },
+      onDashAfterimage: (x, y, z, element) => {
+        this.tmpVecA.set(x, y, z);
+        this.vfx.spawnDashAfterimage(this.tmpVecA, elementToHex(element));
+      },
       onSound: (kind) => {
         if (kind === 'attack') this.sound.playSlash('physical');
         else if (kind === 'hit') this.sound.playHit(false);
@@ -414,18 +594,7 @@ export class GameEngine {
     this.ruleEngine.setEventEngine(this.eventEngine);
 
     // Listen to elemental reactions & combat hits for VFX, SFX, hit-shake, rumble, and 3D callouts
-    const elementColor = (el: ElementType): string => {
-      switch (el) {
-        case 'fire': return '#fb923c';
-        case 'water': return '#38bdf8';
-        case 'ice': return '#7dd3fc';
-        case 'lightning': return '#22d3ee';
-        case 'solar': return '#fbbf24';
-        case 'shadow': return '#c084fc';
-        case 'arcane': return '#a78bfa';
-        case 'physical': return '#f8fafc';
-      }
-    };
+    const elementColor = elementToHex;
 
     this.signalBus.on('damageDealt', (payload) => {
       const target = this.ecs.getEntity(payload.targetId);
@@ -522,6 +691,25 @@ export class GameEngine {
         this.sound.unlock();
         if (this.mode === 'play') this.triggerAbilitySlot(idx);
       },
+      onAbilityAimStart: (idx) => {
+        this.sound.unlock();
+        if (this.mode === 'play') {
+          const hero = this.getPossessedEntity();
+          const abId = hero ? this.ruleEngine.getEffectiveAbilityIds(hero)[idx] : undefined;
+          if (abId) this.startAbilityAim(abId);
+        }
+      },
+      onAbilityAimRelease: (idx) => {
+        if (this.mode === 'play') {
+          if (this.activeAimAbilityId) this.releaseAbilityAim();
+          else this.triggerAbilitySlot(idx);
+        } else {
+          this.cancelAbilityAim();
+        }
+      },
+      onAbilityAimCancel: () => {
+        this.cancelAbilityAim();
+      },
       onDashSpecial: () => {
         this.sound.unlock();
         if (this.mode === 'play') this.triggerDashSpecial();
@@ -583,6 +771,10 @@ export class GameEngine {
 
     this.inputMap.attach(container);
     this.attachStudioPointerHandlers(container);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('error', this.handleWindowError);
+      window.addEventListener('unhandledrejection', this.handleUnhandledRejection);
+    }
 
     this.resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -599,12 +791,66 @@ export class GameEngine {
     // Load live world immediately behind the Hub overlay (cinematic orbit on frame 1!)
     this.loadWorld(DEFAULT_WORLD_ID);
 
-    // Hydrate persisted forks, GLBs, and RSI skills asynchronously without blocking frame 1
+    // Hydrate persisted forks, GLBs, shared animations, and RSI skills asynchronously without blocking frame 1
+    void this.preloadSharedAnimations();
     void this.hydratePersistenceBackground();
 
     this.mounted = true;
     this.lastFrameTs = performance.now();
     this.scheduleNextFrame();
+  }
+
+  private async preloadSharedAnimations(): Promise<void> {
+    if (this.sharedAnimPreloadStarted) return;
+    this.sharedAnimPreloadStarted = true;
+    try {
+      const clips = await loadAnimationLibrary(SHARED_HUMANOID_ANIM_LIBRARY.glbUrl);
+      if (this.disposed || clips.length === 0) return;
+      this.sharedHumanoidClips = clips;
+
+      // Retarget any already-loaded skeletal GLBs that had no embedded clips
+      for (const [bpId, entry] of this.glbRoots.entries()) {
+        if (entry.hasSkeleton && entry.animations.length === 0) {
+          entry.animations = retargetClipsToSkeleton(clips, entry.root);
+          for (const e of this.ecs.getAllEntities()) {
+            if (e.blueprintId === bpId) e.dirtyVisual = true;
+          }
+        }
+      }
+    } catch {
+      // Offline / missing file gracefully stays on procedural animation fallback
+    }
+  }
+
+  private async ensureGlbUrlLoaded(url: string, blueprintId: string): Promise<void> {
+    if (!url || this.glbRoots.has(blueprintId) || this.glbUrlLoadInFlight.has(blueprintId)) return;
+    this.glbUrlLoadInFlight.add(blueprintId);
+    try {
+      const loaded = await loadGlbFromUrl(url);
+      if (this.disposed) {
+        disposeObjectTree(loaded.root, true);
+        return;
+      }
+      let animations = loaded.animations;
+      if (loaded.hasSkeleton && animations.length === 0 && this.sharedHumanoidClips.length > 0) {
+        animations = retargetClipsToSkeleton(this.sharedHumanoidClips, loaded.root);
+      }
+      this.glbRoots.set(blueprintId, {
+        root: loaded.root,
+        animations,
+        hasSkeleton: loaded.hasSkeleton,
+      });
+      for (const e of this.ecs.getAllEntities()) {
+        if (e.blueprintId === blueprintId) e.dirtyVisual = true;
+      }
+    } catch (err) {
+      this.recordTelemetry('client_error', 'warn', `GLB URL fallback: ${url}`, {
+        blueprintId,
+        error: err instanceof Error ? err.message : String(err),
+      }, false);
+    } finally {
+      this.glbUrlLoadInFlight.delete(blueprintId);
+    }
   }
 
   private async hydratePersistenceBackground(): Promise<void> {
@@ -658,6 +904,12 @@ export class GameEngine {
         void this.supabase.loadSkills().then((remote) => {
           if (remote.length > 0 && !this.disposed) this.harness.loadSavedSkills(remote);
         });
+        void this.supabase.loadRigProfiles().then((profiles) => {
+          if (profiles.length > 0 && !this.disposed) this.rigProfiles = profiles;
+        });
+        void this.supabase.loadAnimationLibraries().then((libs) => {
+          if (libs.length > 0 && !this.disposed) this.animationLibraries = libs;
+        });
       }
     } catch {
       // Offline / local fallback remains fully operational
@@ -710,15 +962,21 @@ export class GameEngine {
     this.resizeObserver = null;
     this.detachStudioPointerHandlers();
     this.inputMap.detach();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('error', this.handleWindowError);
+      window.removeEventListener('unhandledrejection', this.handleUnhandledRejection);
+    }
     this.unsubRemoteReload?.();
     this.unsubRemoteReload = null;
 
     this.clearVisuals();
     this.clearPeerBeacons();
+    this.clearStudioArenaProps();
     for (const entry of this.glbRoots.values()) {
       disposeObjectTree(entry.root, true);
     }
     this.glbRoots.clear();
+    this.aimTelegraph.dispose();
     this.vfx.dispose();
     this.env.dispose();
     this.studioManager.dispose();
@@ -770,20 +1028,33 @@ export class GameEngine {
       if (Math.abs(this.latestInput.wheelDelta) > 0.001) {
         this.studioManager.zoom(this.latestInput.wheelDelta * 120);
       }
-      // Gamepad stick orbit & trigger zoom inside Studio 3D
-      const orbX = Math.abs(this.latestInput.rawRightX) > 0.04 ? this.latestInput.rawRightX : this.latestInput.moveX;
-      const orbY = Math.abs(this.latestInput.rawRightY) > 0.04 ? this.latestInput.rawRightY : this.latestInput.moveZ;
-      if (Math.abs(orbX) > 0.04 || Math.abs(orbY) > 0.04) {
-        this.studioManager.orbit(orbX * 260 * rawDt, orbY * 195 * rawDt);
+      if (this.studioViewMode === 'arena') {
+        this.stepStudioArena(rawDt);
+      } else {
+        // Gamepad stick orbit & trigger zoom inside Studio inspect mode
+        const orbX = Math.abs(this.latestInput.rawRightX) > 0.04 ? this.latestInput.rawRightX : this.latestInput.moveX;
+        const orbY = Math.abs(this.latestInput.rawRightY) > 0.04 ? this.latestInput.rawRightY : this.latestInput.moveZ;
+        if (Math.abs(orbX) > 0.04 || Math.abs(orbY) > 0.04) {
+          this.studioManager.orbit(orbX * 260 * rawDt, orbY * 195 * rawDt);
+        }
       }
       const triggerZoom = this.latestInput.ltValue - this.latestInput.rtValue;
       if (Math.abs(triggerZoom) > 0.08) {
         this.studioManager.zoom(triggerZoom * 240 * rawDt);
       }
+      if (this.studioDummyHitFlash > 0 && this.studioDummyGroup) {
+        this.studioDummyHitFlash = Math.max(0, this.studioDummyHitFlash - rawDt * 4);
+        this.studioDummyGroup.rotation.z = Math.sin(this.studioDummyHitFlash * 22) * 0.16;
+      }
       this.studioManager.update(rawDt, this.elapsedSec);
       this.renderer.renderActiveScene(this.studioManager.scene, this.studioManager.camera);
       this.scheduleNextFrame();
       return;
+    }
+
+    // Update active MOBA ability aim telegraph while holding aim
+    if (this.activeAimAbilityId) {
+      this.updateAbilityAim();
     }
 
     // 4. Camera orbit & zoom updates
@@ -936,6 +1207,7 @@ export class GameEngine {
     this.ecs.clear();
     this.ecs.clearSnapshots();
     this.remoteReloadHistory.clear();
+    this.cancelAbilityAim();
     this.callouts = [];
     this.cameraShake = 0;
     this.decisionRuntime.clearCache();
@@ -1163,7 +1435,12 @@ export class GameEngine {
             ridingId: null,
             mountable: true,
             isVehicle: true,
-            vehicleClass: bp.vehicleClass,
+            vehicleClass:
+              bp.vehicleClass === 'ship' || bp.vehicleClass === 'spaceship' || bp.vehicleClass === 'car'
+                ? bp.vehicleClass
+                : bp.vehicleClass === 'plane'
+                  ? 'spaceship'
+                  : 'car',
             seatSocket: bp.socket ?? 'pilot_socket',
             maxSpeed: bp.maxSpeed,
           },
@@ -1645,9 +1922,216 @@ export class GameEngine {
     const env = this.registry.get(blueprintId);
     if (!env) return;
     this.studioBlueprintId = blueprintId;
-    const glbRoot = this.resolveGlbRootForEnvelope(env);
-    this.studioManager.setPreviewBlueprint(env, this.registry, glbRoot);
+    this.studioSelectedPart = null;
+    const url = typeof env.payload.glbUrl === 'string' ? env.payload.glbUrl : undefined;
+    const glbEntry = this.resolveGlbEntryForEnvelope(env);
+    if (url && !glbEntry) {
+      void this.ensureGlbUrlLoaded(url, blueprintId).then(() => {
+        if (this.studioBlueprintId === blueprintId && !this.disposed) {
+          const updatedEnv = this.registry.get(blueprintId);
+          if (updatedEnv) {
+            const loaded = this.resolveGlbEntryForEnvelope(updatedEnv);
+            this.studioManager.setPreviewBlueprint(updatedEnv, this.registry, loaded?.root, loaded?.animations);
+          }
+        }
+      });
+    }
+    this.studioManager.setPreviewBlueprint(env, this.registry, glbEntry?.root, glbEntry?.animations);
     this.setMode('studio');
+  }
+
+  setStudioViewMode(mode: StudioViewMode): void {
+    this.studioViewMode = mode;
+    this.studioManager.setViewMode(mode);
+    if (mode === 'arena') {
+      this.studioArenaPos.set(0, 0.04, 0);
+      this.studioArenaRotY = 0;
+      this.studioArenaVy = 0;
+      this.studioArenaAnimState = 'idle';
+      this.studioManager.setPreviewTransform(this.studioArenaPos, this.studioArenaRotY, 'idle');
+    } else {
+      this.clearStudioArenaProps();
+    }
+    this.recordTelemetry('studio_action', 'info', `Studio view mode: ${mode}`, undefined, false);
+  }
+
+  setStudioTPose(enabled: boolean): void {
+    this.studioManager.setTPoseOverride(enabled);
+  }
+
+  pickStudioPart(ndcX: number, ndcY: number): string | null {
+    const picked = this.studioManager.pickPartAtNdc(ndcX, ndcY);
+    this.studioSelectedPart = picked;
+    return picked;
+  }
+
+  setStudioEquipItem(itemId: string | null, slot: 'right' | 'left' = 'right'): void {
+    if (!this.studioBlueprintId) return;
+    const env = this.registry.get(this.studioBlueprintId);
+    if (!env || env.kind !== 'player') return;
+    const targetSocket: SocketName = slot === 'left' ? 'hand_left_socket' : 'hand_right_socket';
+    const current = Array.isArray(env.payload.equippedItemIds)
+      ? [...(env.payload.equippedItemIds as string[])]
+      : [];
+    const filtered = current.filter((id) => this.registry.getItem(id)?.socket !== targetSocket);
+    if (itemId) filtered.push(itemId);
+    const updated: BlueprintEnvelope = {
+      ...env,
+      payload: { ...env.payload, equippedItemIds: filtered.slice(-6) },
+    };
+    this.registry.register(updated);
+    const glbEntry = this.resolveGlbEntryForEnvelope(updated);
+    this.studioManager.setPreviewBlueprint(updated, this.registry, glbEntry?.root, glbEntry?.animations);
+  }
+
+  private clearStudioArenaProps(): void {
+    if (this.studioMountGroup) {
+      this.studioMountGroup.parent?.remove(this.studioMountGroup);
+      disposeObjectTree(this.studioMountGroup);
+      this.studioMountGroup = null;
+    }
+    if (this.studioDummyGroup) {
+      this.studioDummyGroup.parent?.remove(this.studioDummyGroup);
+      disposeObjectTree(this.studioDummyGroup);
+      this.studioDummyGroup = null;
+    }
+  }
+
+  summonStudioMount(blueprintId: string | null): void {
+    if (this.studioMountGroup) {
+      this.studioMountGroup.parent?.remove(this.studioMountGroup);
+      disposeObjectTree(this.studioMountGroup);
+      this.studioMountGroup = null;
+    }
+    if (!blueprintId) return;
+    const env = this.registry.get(blueprintId);
+    if (!env) return;
+    const parent = this.studioManager.getArenaGroup();
+    const glbEntry = this.resolveGlbEntryForEnvelope(env);
+    let built: BuiltAsset | null = null;
+    if (env.kind === 'player') {
+      const bp = this.registry.getPlayer(blueprintId);
+      if (bp) built = buildPlayerVisual(bp, [], glbEntry?.root, glbEntry?.animations);
+    } else if (env.kind === 'item') {
+      const bp = this.registry.getItem(blueprintId);
+      if (bp) built = buildItemVisual(bp, glbEntry?.root, glbEntry?.animations);
+    }
+    if (!built) return;
+    built.root.position.set(-2.6, 0.04, 0.2);
+    parent.add(built.root);
+    this.studioMountGroup = built.root;
+  }
+
+  summonStudioDummy(blueprintId = 'pl_orc_warrior'): void {
+    if (this.studioDummyGroup) {
+      this.studioDummyGroup.parent?.remove(this.studioDummyGroup);
+      disposeObjectTree(this.studioDummyGroup);
+      this.studioDummyGroup = null;
+    }
+    const env = this.registry.get(blueprintId) ?? this.registry.get('pl_orc_warrior');
+    if (!env || env.kind !== 'player') return;
+    const bp = this.registry.getPlayer(env.id);
+    if (!bp) return;
+    const glbEntry = this.resolveGlbEntryForEnvelope(env);
+    const built = buildPlayerVisual(bp, [], glbEntry?.root, glbEntry?.animations);
+    built.root.position.set(0, 0.04, -3.4);
+    built.root.rotation.y = 0;
+    this.studioManager.getArenaGroup().add(built.root);
+    this.studioDummyGroup = built.root;
+  }
+
+  previewStudioAbility(abilityId: string): boolean {
+    const ab = this.registry.getAbility(abilityId);
+    if (!ab) return false;
+    const animState: AnimationState =
+      ab.aimShape === 'dash_arrow' || ab.isGapCloser
+        ? 'dodge_dash'
+        : ab.aimShape === 'circle_ground' || ab.aimShape === 'line_beam'
+          ? 'cast_spell'
+          : ab.actions.some((a) => a.type === 'spawn_projectile')
+            ? 'ranged_shoot'
+            : 'primary_attack';
+    this.studioArenaAnimState = animState;
+    this.studioArenaAnimTimer = 0.6;
+    if (animState === 'dodge_dash') {
+      this.studioArenaDashTimer = 0.28;
+    }
+    this.studioManager.setAnimationState(animState);
+    if (this.studioDummyGroup) {
+      this.studioDummyHitFlash = 0.9;
+    }
+    this.sound.playSlash(ab.element);
+    return true;
+  }
+
+  forceTintStudioAsset(patch: Partial<PbrMaterialSpec>): void {
+    this.studioManager.updatePreviewMaterial(patch, true);
+  }
+
+  restoreStudioOriginalTextures(): void {
+    if (!this.studioBlueprintId) return;
+    const env = this.registry.get(this.studioBlueprintId);
+    if (!env) return;
+    const glbEntry = this.resolveGlbEntryForEnvelope(env);
+    this.studioManager.setPreviewBlueprint(env, this.registry, glbEntry?.root, glbEntry?.animations);
+  }
+
+  private stepStudioArena(dt: number): void {
+    const radius = this.studioManager.getArenaBounds();
+    const maxBound = Math.max(4, radius - 1.5);
+    const mx = this.latestInput.moveX;
+    const mz = this.latestInput.moveZ;
+    const moveMag = Math.hypot(mx, mz);
+    const speed = this.latestInput.boost ? 7.5 : 4.2;
+
+    if (moveMag > 0.05) {
+      this.studioArenaPos.x += (mx / Math.max(1, moveMag)) * speed * dt;
+      this.studioArenaPos.z += (mz / Math.max(1, moveMag)) * speed * dt;
+      this.studioArenaRotY = Math.atan2(mx, mz);
+    }
+
+    if (this.latestInput.jump && this.studioArenaPos.y <= 0.05) {
+      this.studioArenaVy = 6.2;
+      this.studioArenaAnimState = 'jump';
+      this.studioArenaAnimTimer = 0.45;
+    }
+    if (this.latestInput.attackHeld && this.studioArenaAnimTimer <= 0.1) {
+      this.studioArenaAnimState = 'primary_attack';
+      this.studioArenaAnimTimer = 0.42;
+      if (this.studioDummyGroup) this.studioDummyHitFlash = 0.85;
+      this.sound.playSlash('physical');
+    }
+    this.studioArenaVy -= 18 * dt;
+    this.studioArenaPos.y += this.studioArenaVy * dt;
+    if (this.studioArenaPos.y < 0.04) {
+      this.studioArenaPos.y = 0.04;
+      this.studioArenaVy = 0;
+    }
+
+    if (this.studioArenaDashTimer > 0) {
+      this.studioArenaDashTimer = Math.max(0, this.studioArenaDashTimer - dt);
+      this.studioArenaPos.x += Math.sin(this.studioArenaRotY) * 10 * dt;
+      this.studioArenaPos.z += Math.cos(this.studioArenaRotY) * 10 * dt;
+    }
+
+    const rDist = Math.hypot(this.studioArenaPos.x, this.studioArenaPos.z);
+    if (rDist > maxBound) {
+      const s = maxBound / rDist;
+      this.studioArenaPos.x *= s;
+      this.studioArenaPos.z *= s;
+    }
+
+    if (this.studioArenaAnimTimer > 0) {
+      this.studioArenaAnimTimer = Math.max(0, this.studioArenaAnimTimer - dt);
+    } else if (this.studioArenaPos.y > 0.2) {
+      this.studioArenaAnimState = 'jump';
+    } else if (moveMag > 0.05) {
+      this.studioArenaAnimState = this.latestInput.boost ? 'run' : 'walk';
+    } else {
+      this.studioArenaAnimState = 'idle';
+    }
+
+    this.studioManager.setPreviewTransform(this.studioArenaPos, this.studioArenaRotY, this.studioArenaAnimState);
   }
 
   updateStudioMaterial(
@@ -1668,6 +2152,162 @@ export class GameEngine {
 
   zoomStudio(delta: number): void {
     this.studioManager.zoom(delta);
+  }
+
+  zoomCamera(delta: number): void {
+    if (this.mode === 'studio') {
+      this.studioManager.zoom(delta * 120);
+      return;
+    }
+    this.cameraDistance = Math.max(5.5, Math.min(34, this.cameraDistance + delta * 1.4));
+  }
+
+  spawnBlueprintBatch(blueprintId: string, count: number): number {
+    const safeCount = Math.max(1, Math.min(10, Math.round(count)));
+    const hero = this.getPossessedEntity();
+    const anchor = hero?.mount?.ridingId ? this.ecs.getEntity(hero.mount.ridingId) ?? hero : hero;
+    const baseX = anchor?.transform.x ?? 0;
+    const baseY = anchor?.transform.y ?? 3.5;
+    const baseZ = anchor?.transform.z ?? 0;
+    const yaw = anchor?.transform.rotY ?? Math.PI;
+    let spawned = 0;
+
+    for (let i = 0; i < safeCount; i++) {
+      const arcSpan = Math.min(Math.PI * 0.72, (safeCount - 1) * 0.34);
+      const frac = safeCount === 1 ? 0 : i / (safeCount - 1) - 0.5;
+      const angle = yaw + frac * arcSpan;
+      const row = Math.floor(i / 5);
+      const dist = 5.5 + row * 3.0;
+      const x = baseX + Math.sin(angle) * dist;
+      const z = baseZ + Math.cos(angle) * dist;
+      const id = this.spawnBlueprintAt(blueprintId, x, baseY + 0.5, z, { rotationY: yaw + Math.PI });
+      if (id) {
+        spawned++;
+        this.tmpVecA.set(x, baseY, z);
+        this.vfx.spawnHotReloadRing(this.tmpVecA, '#22d3ee');
+      }
+    }
+    if (spawned > 0) this.sound.playHotReload();
+    return spawned;
+  }
+
+  startAbilityAim(abilityId: string): boolean {
+    const hero = this.getPossessedEntity();
+    const ab = this.registry.getAbility(abilityId);
+    if (!hero || !ab) return false;
+    this.activeAimAbilityId = ab.id;
+    const anchor = hero.mount?.ridingId ? this.ecs.getEntity(hero.mount.ridingId) ?? hero : hero;
+    this.aimDirX = Math.sin(anchor.transform.rotY);
+    this.aimDirZ = Math.cos(anchor.transform.rotY);
+    this.aimTargetPoint.set(
+      anchor.transform.x + this.aimDirX * Math.min(ab.range * 0.65, 12),
+      anchor.transform.y,
+      anchor.transform.z + this.aimDirZ * Math.min(ab.range * 0.65, 12),
+    );
+    this.updateAbilityAim();
+    return true;
+  }
+
+  updateAbilityAim(ndcX?: number, ndcY?: number): void {
+    if (!this.activeAimAbilityId) return;
+    const hero = this.getPossessedEntity();
+    const ab = this.registry.getAbility(this.activeAimAbilityId);
+    if (!hero || !ab) {
+      this.cancelAbilityAim();
+      return;
+    }
+    const anchor = hero.mount?.ridingId ? this.ecs.getEntity(hero.mount.ridingId) ?? hero : hero;
+    if (ndcX !== undefined && ndcY !== undefined) {
+      this.aimNdc.set(ndcX, ndcY);
+      this.aimGroundPlane.constant = -anchor.transform.y;
+      this.aimRaycaster.setFromCamera(this.aimNdc, this.worldCamera);
+      const hit = new THREE.Vector3();
+      if (this.aimRaycaster.ray.intersectPlane(this.aimGroundPlane, hit)) {
+        const dx = hit.x - anchor.transform.x;
+        const dz = hit.z - anchor.transform.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > 0.25) {
+          this.aimDirX = dx / dist;
+          this.aimDirZ = dz / dist;
+          const clampedDist = Math.min(ab.range, dist);
+          this.aimTargetPoint.set(
+            anchor.transform.x + this.aimDirX * clampedDist,
+            sampleTerrainHeight(this.currentScenario.id, anchor.transform.x + this.aimDirX * clampedDist, anchor.transform.z + this.aimDirZ * clampedDist),
+            anchor.transform.z + this.aimDirZ * clampedDist,
+          );
+        }
+      }
+    } else {
+      // Follow current facing / assisted target automatically for keyboard/gamepad aiming
+      const nearest = this.ruleEngine.findNearestHostile(hero, ab.range);
+      if (nearest) {
+        const dx = nearest.transform.x - anchor.transform.x;
+        const dz = nearest.transform.z - anchor.transform.z;
+        const dist = Math.hypot(dx, dz) || 1;
+        this.aimDirX = dx / dist;
+        this.aimDirZ = dz / dist;
+        this.aimTargetPoint.set(nearest.transform.x, nearest.transform.y, nearest.transform.z);
+      } else {
+        this.aimDirX = Math.sin(anchor.transform.rotY);
+        this.aimDirZ = Math.cos(anchor.transform.rotY);
+        const d = Math.min(ab.range * 0.65, 14);
+        this.aimTargetPoint.set(
+          anchor.transform.x + this.aimDirX * d,
+          sampleTerrainHeight(this.currentScenario.id, anchor.transform.x + this.aimDirX * d, anchor.transform.z + this.aimDirZ * d),
+          anchor.transform.z + this.aimDirZ * d,
+        );
+      }
+    }
+
+    this.tmpVecA.set(anchor.transform.x, anchor.transform.y, anchor.transform.z);
+    this.aimTelegraph.update({
+      shape: ab.aimShape,
+      origin: this.tmpVecA,
+      dirX: this.aimDirX,
+      dirZ: this.aimDirZ,
+      range: ab.range,
+      coneAngleDeg: ab.coneAngleDeg,
+      aoeRadius: ab.aoeRadius,
+      beamWidth: ab.beamWidth,
+      targetPoint: ab.aimShape === 'circle_ground' ? this.aimTargetPoint : undefined,
+      color: elementToHex(ab.element),
+      sampleHeight:
+        this.currentScenario.id === 'sc_orbital_sector'
+          ? undefined
+          : (x, z) => sampleTerrainHeight(this.currentScenario.id, x, z),
+      pulseTime: this.elapsedSec,
+    });
+  }
+
+  releaseAbilityAim(): boolean {
+    const abId = this.activeAimAbilityId;
+    this.activeAimAbilityId = null;
+    this.aimTelegraph.hide();
+    this.inputMap.clearAbilityAim();
+    if (!abId) return false;
+    const hero = this.getPossessedEntity();
+    if (!hero) return false;
+    const ok = this.ruleEngine.executeAbility(
+      hero,
+      abId,
+      this.currentScenario,
+      null,
+      { x: this.aimDirX, y: 0, z: this.aimDirZ },
+      {
+        aimDir: { x: this.aimDirX, y: 0, z: this.aimDirZ },
+        aimPoint: { x: this.aimTargetPoint.x, y: this.aimTargetPoint.y, z: this.aimTargetPoint.z },
+      },
+    );
+    if (ok) {
+      this.recordTelemetry('combat_ability', 'info', `Ability cast: ${abId}`, { abilityId: abId }, false);
+    }
+    return ok;
+  }
+
+  cancelAbilityAim(): void {
+    this.activeAimAbilityId = null;
+    this.aimTelegraph.hide();
+    this.inputMap.clearAbilityAim();
   }
 
   forkFromStudio(
@@ -1719,29 +2359,121 @@ export class GameEngine {
     return forked;
   }
 
-  async importGlbFile(file: File, category: 'player' | 'item' | 'prop' = 'player'): Promise<GlbImportReport> {
-    const hint: 'player' | 'vehicle' | 'item' = category === 'player' ? 'player' : 'item';
-    const { report, rawBuffer } = await this.glbImporter.importFile(file, this.renderer, hint);
-
-    this.registry.register(report.blueprint);
-    this.registry.storeGlbBuffer(report.blueprint.id, rawBuffer);
-    void this.storage.saveBlueprint(report.blueprint);
-    void this.storage.saveGlbBuffer(report.blueprint.id, rawBuffer);
-
+  async importGlbFile(file: File, category: 'player' | 'vehicle' | 'item' | 'prop' = 'player'): Promise<GlbImportReport> {
     try {
-      const inst = await instantiateFromBuffer(rawBuffer);
-      this.glbRoots.set(report.blueprint.id, { root: inst.root, animations: inst.animations });
-    } catch {
-      // If re-parse fails, procedural fallback renders smoothly
-    }
+      const { report, rawBuffer } = await this.glbImporter.importFromFile(file, category, this.renderer);
+      this.clearLastGlbError();
 
-    this.signalBus.emit('toast', {
-      id: `glb_${Date.now()}`,
-      level: report.warnings.length > 0 ? 'warning' : 'success',
-      title: `GLB importado: ${report.blueprint.name}`,
-      detail: `${report.triangleCount.toLocaleString()} tris • ${report.detectedBones.length} ossos`,
-    });
-    return report;
+      this.registry.register(report.blueprint);
+      this.registry.storeGlbBuffer(report.blueprint.id, rawBuffer);
+      void this.storage.saveBlueprint(report.blueprint);
+      void this.storage.saveGlbBuffer(report.blueprint.id, rawBuffer);
+
+      try {
+        const inst = await instantiateFromBuffer(rawBuffer, category);
+        let animations = inst.animations;
+        if (inst.hasSkeleton && animations.length === 0 && this.sharedHumanoidClips.length > 0) {
+          animations = retargetClipsToSkeleton(this.sharedHumanoidClips, inst.root);
+        }
+        this.glbRoots.set(report.blueprint.id, {
+          root: inst.root,
+          animations,
+          hasSkeleton: inst.hasSkeleton,
+        });
+      } catch {
+        // If re-parse fails, procedural fallback renders smoothly
+      }
+
+      this.recordTelemetry('glb_import_ok', 'info', `GLB imported: ${file.name}`, {
+        triangles: report.triangleCount,
+        bones: report.detectedBones.length,
+        rigId: report.detectedRigId,
+        retargetedFromLibrary: report.retargetedFromLibrary,
+      });
+
+      this.signalBus.emit('toast', {
+        id: `glb_${Date.now()}`,
+        level: report.warnings.length > 0 ? 'warning' : 'success',
+        title: `GLB importado: ${report.blueprint.name}`,
+        detail: `${report.triangleCount.toLocaleString()} tris • ${report.detectedBones.length} ossos`,
+      });
+      return report;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.lastGlbError = { fileName: file.name, message, at: Date.now() };
+      this.recordTelemetry('glb_import_error', 'error', `GLB import failed (${file.name}): ${message}`, {
+        fileName: file.name,
+        sizeBytes: file.size,
+      });
+      this.signalBus.emit('toast', {
+        id: `glb_err_${Date.now()}`,
+        level: 'error',
+        title: `Falha ao importar ${file.name}`,
+        detail: message,
+      });
+      throw err;
+    }
+  }
+
+  getLastGlbError(): GlbErrorRecord | null {
+    return this.lastGlbError ? { ...this.lastGlbError } : null;
+  }
+
+  clearLastGlbError(): void {
+    this.lastGlbError = null;
+  }
+
+  getRigProfiles(): RigProfileRecord[] {
+    return [...this.rigProfiles];
+  }
+
+  getAnimationLibraries(): AnimationLibraryRecord[] {
+    return [...this.animationLibraries];
+  }
+
+  private recordTelemetry(
+    eventType: TelemetryEventType,
+    severity: 'info' | 'warn' | 'error',
+    summary: string,
+    payload?: Record<string, unknown>,
+    sendCloud = true,
+  ): void {
+    const entry: TelemetryBufferEntry = { ts: Date.now(), eventType, severity, summary, payload };
+    this.telemetryBuffer.push(entry);
+    if (this.telemetryBuffer.length > MAX_TELEMETRY_BUFFER) {
+      this.telemetryBuffer.shift();
+    }
+    if (sendCloud && this.supabase.isConfigured()) {
+      void this.supabase.logTelemetryEvent({
+        sessionId: this.sessionId,
+        eventType,
+        severity,
+        summary,
+        payload,
+      });
+    }
+  }
+
+  exportTelemetryReport(): string {
+    const stats = this.renderer.getStats();
+    const report = {
+      timestamp: new Date().toISOString(),
+      version: '2.0.0',
+      sessionId: this.sessionId,
+      backend: this.renderer.getBackend(),
+      qualityTier: this.renderer.getQualityTier(),
+      fps: this.currentFps,
+      drawCalls: stats.drawCalls,
+      triangles: stats.triangles,
+      activeWorldId: this.ecs.worldLore.worldId,
+      scenarioId: this.currentScenario.id,
+      entityCount: this.ecs.size,
+      lastGlbError: this.lastGlbError,
+      recentEvents: this.telemetryBuffer.slice(-60),
+      aiJobs: this.orchestrator.getJobs().slice(0, 12),
+    };
+    this.recordTelemetry('session_export', 'info', 'Telemetry report exported', { events: this.telemetryBuffer.length });
+    return JSON.stringify(report, null, 2);
   }
 
   setQualityTier(tier: QualityTierSetting): void {
@@ -1767,10 +2499,14 @@ export class GameEngine {
   async submitAiPrompt(
     prompt: string,
     attachments?: Array<{ name: string; type: string; textContent?: string; dataUrl?: string }>,
+    studioContext?: StudioContextPayload,
   ): Promise<AiJobTrace> {
     const hero = this.getPossessedEntity();
     const mappedAttachments = attachments?.map(mapAttachmentInput);
-    return this.orchestrator.submitPrompt(prompt, {
+    const ctx = studioContext ?? (this.mode === 'studio' && this.studioBlueprintId
+      ? { blueprintId: this.studioBlueprintId, selectedPart: this.studioSelectedPart ?? undefined }
+      : undefined);
+    const trace = await this.orchestrator.submitPrompt(prompt, {
       attachments: mappedAttachments,
       activeWorldId: this.ecs.worldLore.worldId,
       anchorPosition: hero
@@ -1780,7 +2516,15 @@ export class GameEngine {
             hero.transform.z + Math.cos(hero.transform.rotY) * 6,
           ]
         : undefined,
+      studioContext: ctx,
     });
+    this.recordTelemetry('ai_job', trace.status === 'completed' ? 'info' : 'warn', `AI job ${trace.status}: ${prompt.slice(0, 80)}`, {
+      jobId: trace.id,
+      mode: trace.mode,
+      provider: trace.provider,
+      score: trace.validatorScore,
+    });
+    return trace;
   }
 
   captureViewportThumbnail(): string {
@@ -2067,9 +2811,11 @@ export class GameEngine {
     };
   }
 
-  private resolveGlbRootForEnvelope(env: BlueprintEnvelope): THREE.Object3D | undefined {
-    const assetId = typeof env.payload.glbAssetId === 'string' ? env.payload.glbAssetId : env.id;
-    return this.glbRoots.get(assetId)?.root;
+  private resolveGlbEntryForEnvelope(
+    env: BlueprintEnvelope,
+  ): { root: THREE.Group; animations: THREE.AnimationClip[]; hasSkeleton?: boolean } | undefined {
+    const assetId = typeof env.payload.glbAssetId === 'string' ? env.payload.glbAssetId : undefined;
+    return (assetId ? this.glbRoots.get(assetId) : undefined) ?? this.glbRoots.get(env.id);
   }
 
   private scheduleTier2AiBatch(): void {
@@ -2430,12 +3176,27 @@ export class GameEngine {
     this.worldCamera.lookAt(this.cameraLookAt);
   }
 
+  private detachRidersFromMount(mountId: string): void {
+    for (const [rid, rSlot] of this.entityVisuals.entries()) {
+      if (rSlot.attachedToParentId === mountId && rSlot.asset) {
+        this.worldScene.add(rSlot.asset.root);
+        rSlot.asset.root.visible = true;
+        rSlot.attachedToParentId = null;
+        const rider = this.ecs.getEntity(rid);
+        if (rider && (rider.animState === 'mounted_ride' || rider.animState === 'vehicle_pilot')) {
+          rider.animState = 'idle';
+        }
+      }
+    }
+  }
+
   private syncEntityVisuals(dt: number): void {
-    // Cleanup removed entities
+    // Cleanup removed entities (detach any riders first so mount.dispose() never destroys rider meshes)
     for (const [id, slot] of this.entityVisuals.entries()) {
       if (!this.ecs.hasEntity(id)) {
+        this.detachRidersFromMount(id);
         if (slot.asset) {
-          this.worldScene.remove(slot.asset.root);
+          slot.asset.root.parent?.remove(slot.asset.root);
           slot.asset.dispose();
         }
         if (slot.lootGroup) {
@@ -2446,11 +3207,13 @@ export class GameEngine {
       }
     }
 
+    // Pass 1: Ensure visual assets exist & apply material updates
     for (const e of this.ecs.getAllEntities()) {
       let slot = this.entityVisuals.get(e.id);
       if (!slot || e.dirtyVisual) {
         if (slot?.asset) {
-          this.worldScene.remove(slot.asset.root);
+          this.detachRidersFromMount(e.id);
+          slot.asset.root.parent?.remove(slot.asset.root);
           slot.asset.dispose();
         }
         if (slot?.lootGroup) {
@@ -2458,13 +3221,16 @@ export class GameEngine {
           disposeObjectTree(slot.lootGroup);
         }
 
-        slot = { blueprintId: e.blueprintId, lastRotY: e.transform.rotY };
+        slot = { blueprintId: e.blueprintId, lastRotY: e.transform.rotY, attachedToParentId: null };
         if (e.kind === 'loot' && e.loot) {
           slot.lootGroup = buildLootBeacon(e.loot.itemName, e.loot.element);
           this.worldScene.add(slot.lootGroup);
         } else if (e.kind === 'player') {
           const bp = this.registry.getPlayer(e.blueprintId);
           if (bp) {
+            if (bp.glbUrl && !this.glbRoots.has(bp.id)) {
+              void this.ensureGlbUrlLoaded(bp.glbUrl, bp.id);
+            }
             const equippedItems: ItemBlueprint[] = [];
             if (e.inventory) {
               for (const itemId of Object.values(e.inventory.equipped)) {
@@ -2473,14 +3239,17 @@ export class GameEngine {
                 if (it) equippedItems.push(it);
               }
             }
-            const customGlb = bp.glbAssetId ? this.glbRoots.get(bp.glbAssetId) : undefined;
+            const customGlb = (bp.glbAssetId ? this.glbRoots.get(bp.glbAssetId) : undefined) ?? this.glbRoots.get(bp.id);
             slot.asset = buildPlayerVisual(bp, equippedItems, customGlb?.root, customGlb?.animations);
             this.worldScene.add(slot.asset.root);
           }
         } else if (e.kind === 'item') {
           const bp = e.vehicleItem ?? this.registry.getItem(e.blueprintId);
           if (bp) {
-            const customGlb = bp.glbAssetId ? this.glbRoots.get(bp.glbAssetId) : undefined;
+            if (bp.glbUrl && !this.glbRoots.has(bp.id)) {
+              void this.ensureGlbUrlLoaded(bp.glbUrl, bp.id);
+            }
+            const customGlb = (bp.glbAssetId ? this.glbRoots.get(bp.glbAssetId) : undefined) ?? this.glbRoots.get(bp.id);
             slot.asset = buildItemVisual(bp, customGlb?.root, customGlb?.animations);
             this.worldScene.add(slot.asset.root);
           }
@@ -2499,6 +3268,12 @@ export class GameEngine {
         }
         e.dirtyMaterial = false;
       }
+    }
+
+    // Pass 2: Attach riders to mount/vehicle sockets, control closed-cockpit visibility, and animate
+    for (const e of this.ecs.getAllEntities()) {
+      const slot = this.entityVisuals.get(e.id);
+      if (!slot) continue;
 
       if (slot.lootGroup) {
         slot.lootGroup.position.set(e.transform.x, e.transform.y, e.transform.z);
@@ -2507,6 +3282,63 @@ export class GameEngine {
       }
 
       if (!slot.asset) continue;
+
+      const ridingId = e.mount?.ridingId ?? null;
+      const mountEnt = ridingId ? this.ecs.getEntity(ridingId) : null;
+      const mountSlot = mountEnt ? this.entityVisuals.get(mountEnt.id) : null;
+
+      if (mountEnt && mountSlot?.asset) {
+        const isVehicle = Boolean(mountEnt.mount?.isVehicle);
+        const socketNode = isVehicle
+          ? (mountSlot.asset.sockets.pilot_socket ?? mountSlot.asset.root)
+          : (mountSlot.asset.sockets.saddle_socket ?? mountSlot.asset.root);
+
+        if (slot.asset.root.parent !== socketNode) {
+          socketNode.add(slot.asset.root);
+          slot.attachedToParentId = mountEnt.id;
+        }
+        if (socketNode === mountSlot.asset.root) {
+          slot.asset.root.position.set(0, mountEnt.height * (isVehicle ? 0.45 : 0.68), 0);
+        } else {
+          slot.asset.root.position.set(0, 0, 0);
+        }
+        slot.asset.root.rotation.set(0, 0, 0);
+
+        if (isVehicle) {
+          e.animState = 'vehicle_pilot';
+          const userFlag = mountSlot.asset.root.userData?.closedCockpit;
+          const vehClass = mountEnt.vehicleItem?.vehicleClass ?? mountEnt.mount?.vehicleClass ?? '';
+          const hideRider =
+            userFlag === true || (userFlag === undefined && CLOSED_COCKPIT_CLASSES.has(vehClass));
+          slot.asset.root.visible = !hideRider;
+        } else {
+          e.animState = 'mounted_ride';
+          slot.asset.root.visible = true;
+        }
+
+        if (slot.asset.root.visible) {
+          this.animationSystem.updateAssetAnimation(
+            slot.asset,
+            e.animState,
+            Math.hypot(mountEnt.velocity.vx, mountEnt.velocity.vz),
+            dt,
+            this.elapsedSec,
+            0,
+            e.elemental.hitFlash,
+          );
+        }
+        continue;
+      }
+
+      // Detached / dismounted: restore worldScene parenting, visibility, and idle state
+      if (slot.attachedToParentId || slot.asset.root.parent !== this.worldScene) {
+        this.worldScene.add(slot.asset.root);
+        slot.asset.root.visible = true;
+        slot.attachedToParentId = null;
+        if (e.animState === 'mounted_ride' || e.animState === 'vehicle_pilot') {
+          e.animState = 'idle';
+        }
+      }
 
       slot.asset.root.position.set(e.transform.x, e.transform.y, e.transform.z);
       slot.asset.root.rotation.set(e.transform.rotX, e.transform.rotY, e.transform.rotZ);
@@ -2519,6 +3351,8 @@ export class GameEngine {
         e.animState = 'death';
       } else if (e.canFly && !e.velocity.onGround) {
         e.animState = 'fly';
+      } else if (!e.velocity.onGround && !e.velocity.inWater && e.velocity.vy > 1.2) {
+        e.animState = 'jump';
       } else if (e.archetype === 'horse' || e.archetype === 'wolf') {
         e.animState = speed > 10 ? 'gallop' : speed > 1.2 ? 'walk' : 'idle';
       } else {
@@ -2527,7 +3361,7 @@ export class GameEngine {
 
       const deltaYaw = normalizeAngle(e.transform.rotY - slot.lastRotY);
       slot.lastRotY = e.transform.rotY;
-      const bankAngle = Math.max(-0.6, Math.min(0.6, deltaYaw / Math.max(0.008, dt) * 0.16));
+      const bankAngle = Math.max(-0.6, Math.min(0.6, (deltaYaw / Math.max(0.008, dt)) * 0.16));
 
       this.animationSystem.updateAssetAnimation(
         slot.asset,

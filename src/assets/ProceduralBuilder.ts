@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import { clone as skeletonClone } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type {
-  AnimationState,
   ElementType,
   ItemBlueprint,
   PbrMaterialSpec,
@@ -12,6 +11,11 @@ import type {
 } from '../core/schemas';
 import { createPbrMaterial, updateMaterialUniforms } from '../render/MaterialFactory';
 import { ELEMENT_COLORS } from '../render/VfxPool';
+import {
+  detectRigId,
+  retargetClipsToSkeleton,
+  scoreAndMapAnimations,
+} from './AnimationRetargeter';
 
 export interface BuiltAsset {
   root: THREE.Group;
@@ -20,34 +24,58 @@ export interface BuiltAsset {
   rigPreset: RigPreset;
   mixer?: THREE.AnimationMixer;
   clips?: Record<string, THREE.AnimationAction>;
+  mappedAnimations?: Record<string, string>;
+  hasExternalGlb?: boolean;
+  hasSkeleton?: boolean;
+  closedCockpit?: boolean;
   auraMesh?: THREE.Object3D;
-  updateMaterial(spec: Partial<PbrMaterialSpec>): void;
+  updateMaterial(spec: Partial<PbrMaterialSpec>, opts?: { forceTintGlb?: boolean }): void;
   dispose(): void;
 }
 
+function tagPartName(obj: THREE.Object3D, partName: string): void {
+  obj.userData.partName = partName;
+  obj.traverse((child) => {
+    if (!child.userData.partName) {
+      child.userData.partName = partName;
+    }
+  });
+}
+
+function markColorSlot<T extends THREE.Material>(mat: T, slot: string): T {
+  mat.userData.colorSlot = slot;
+  if (mat instanceof THREE.MeshStandardMaterial) {
+    mat.userData.originalColor = mat.color.clone();
+    if (mat.map) mat.userData.originalMap = mat.map;
+  }
+  return mat;
+}
+
 function makeMaterialBundle(spec: PbrMaterialSpec) {
-  const primary = createPbrMaterial(spec);
-  const secondary = createPbrMaterial(
-    {
+  const primary = markColorSlot(createPbrMaterial(spec), 'albedo');
+  const secondary = markColorSlot(
+    createPbrMaterial({
       ...spec,
       albedo: spec.secondaryColor,
       emissiveIntensity: Math.min(0.45, spec.emissiveIntensity * 0.2),
       metalness: Math.max(0.08, spec.metalness * 0.55),
       roughness: Math.min(0.95, spec.roughness + 0.14),
-    },
+    }),
+    'secondaryColor',
   );
-  const accent = createPbrMaterial(
-    {
+  const accent = markColorSlot(
+    createPbrMaterial({
       ...spec,
       albedo: spec.accentColor,
       emissive: spec.accentColor,
       emissiveIntensity: Math.max(0.4, Math.min(4.0, spec.emissiveIntensity * 0.85)),
       metalness: 0.72,
       roughness: 0.2,
-    },
+    }),
+    'accentColor',
   );
-  const emissive = createPbrMaterial(
-    {
+  const emissive = markColorSlot(
+    createPbrMaterial({
       ...spec,
       albedo: spec.emissive !== '#000000' ? spec.emissive : spec.accentColor,
       emissive: spec.emissive !== '#000000' ? spec.emissive : spec.accentColor,
@@ -55,28 +83,35 @@ function makeMaterialBundle(spec: PbrMaterialSpec) {
       metalness: 0.2,
       roughness: 0.12,
       texturePreset: 'none',
-    },
+    }),
+    'emissive',
   );
-  const darkMetal = createPbrMaterial({
-    ...spec,
-    albedo: '#1e293b',
-    emissive: '#000000',
-    emissiveIntensity: 0,
-    metalness: 0.85,
-    roughness: 0.34,
-    texturePreset: 'brushed_metal',
-  });
-  const glass = new THREE.MeshPhysicalMaterial({
-    color: new THREE.Color('#0f172a'),
-    metalness: 0.15,
-    roughness: 0.08,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.06,
-    transparent: true,
-    opacity: 0.72,
-    emissive: new THREE.Color(spec.accentColor),
-    emissiveIntensity: 0.22,
-  });
+  const darkMetal = markColorSlot(
+    createPbrMaterial({
+      ...spec,
+      albedo: '#1e293b',
+      emissive: '#000000',
+      emissiveIntensity: 0,
+      metalness: 0.85,
+      roughness: 0.34,
+      texturePreset: 'brushed_metal',
+    }),
+    'darkMetal',
+  );
+  const glass = markColorSlot(
+    new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color('#0f172a'),
+      metalness: 0.15,
+      roughness: 0.08,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
+      transparent: true,
+      opacity: 0.72,
+      emissive: new THREE.Color(spec.accentColor),
+      emissiveIntensity: 0.22,
+    }),
+    'glass',
+  );
   return { primary, secondary, accent, emissive, darkMetal, glass };
 }
 
@@ -287,11 +322,18 @@ function buildHumanoid(
   parts: Record<string, THREE.Object3D>,
   mats: MaterialBundle,
 ): void {
-  const isOrc = bp.archetype === 'orc' || bp.archetype === 'boss_orc';
-  const isBoss = bp.archetype === 'boss_orc';
-  const isMage = bp.archetype === 'mage';
-  const shoulderW = isOrc ? 0.39 : 0.31;
-  const torsoW = isOrc ? 0.56 : 0.44;
+  const arch = bp.archetype;
+  const isOrc = arch === 'orc' || arch === 'boss_orc' || arch === 'troll' || arch === 'giant';
+  const isBoss = arch === 'boss_orc' || arch === 'giant';
+  const isMage = arch === 'mage';
+  const isRobot = arch === 'robot' || arch === 'mech';
+  const isNinja = arch === 'ninja';
+  const isElf = arch === 'elf' || arch === 'archer';
+  const isDemon = arch === 'demon';
+  const isCyber = arch === 'cyberpunk' || arch === 'sport';
+  const isSkeleton = arch === 'skeleton';
+  const shoulderW = isOrc ? 0.39 : isRobot ? 0.38 : 0.31;
+  const torsoW = isOrc ? 0.56 : isRobot ? 0.54 : 0.44;
   const hipY = 0.88;
 
   // Pelvis / waist tassets
@@ -332,6 +374,7 @@ function buildHumanoid(
     shin.position.y = -0.62;
     const boot = addShadowMesh(hip, new THREE.BoxGeometry(0.15, 0.13, 0.28), mats.darkMetal);
     boot.position.set(0, -0.81, 0.05);
+    tagPartName(hip, 'legs');
   }
 
   // Torso cuirass
@@ -426,6 +469,97 @@ function buildHumanoid(
         horn.rotation.z = -side * 0.58;
       }
     }
+  } else if (isRobot) {
+    // Sleek armored robot / mech head with glowing panoramic visor & twin antennae
+    const helm = addShadowMesh(headPivot, new THREE.BoxGeometry(0.28, 0.26, 0.28), mats.primary);
+    helm.position.y = 0.22;
+    const faceplate = addShadowMesh(headPivot, new THREE.BoxGeometry(0.25, 0.09, 0.12), mats.darkMetal);
+    faceplate.position.set(0, 0.22, 0.12);
+    const visor = addShadowMesh(headPivot, new THREE.BoxGeometry(0.24, 0.06, 0.06), mats.emissive);
+    visor.position.set(0, 0.24, 0.17);
+    const coreDot = addShadowMesh(torso, new THREE.CylinderGeometry(0.1, 0.1, 0.06, 16), mats.emissive);
+    coreDot.rotation.x = Math.PI * 0.5;
+    coreDot.position.set(0, 0.36, 0.24);
+    for (const side of [-1, 1]) {
+      const ant = addShadowMesh(headPivot, new THREE.CylinderGeometry(0.014, 0.02, 0.22, 6), mats.accent);
+      ant.position.set(side * 0.13, 0.4, -0.02);
+      ant.rotation.z = -side * 0.18;
+      const vent = addShadowMesh(torso, new THREE.BoxGeometry(0.12, 0.16, 0.18), mats.darkMetal);
+      vent.position.set(side * 0.24, 0.52, -0.18);
+    }
+  } else if (isNinja) {
+    const hood = addShadowMesh(headPivot, new THREE.SphereGeometry(0.165, 12, 10), mats.secondary);
+    hood.position.y = 0.22;
+    const mask = addShadowMesh(headPivot, new THREE.BoxGeometry(0.24, 0.12, 0.2), mats.darkMetal);
+    mask.position.set(0, 0.16, 0.06);
+    for (const side of [-1, 1]) {
+      const eye = addShadowMesh(headPivot, new THREE.BoxGeometry(0.06, 0.025, 0.04), mats.emissive);
+      eye.position.set(side * 0.06, 0.25, 0.155);
+      const ribbon = addShadowMesh(headPivot, new THREE.BoxGeometry(0.06, 0.02, 0.32), mats.accent);
+      ribbon.position.set(side * 0.05, 0.28, -0.24);
+      ribbon.rotation.x = -0.35;
+    }
+  } else if (isElf) {
+    const face = addShadowMesh(headPivot, new THREE.SphereGeometry(0.145, 12, 10), mats.primary);
+    face.position.y = 0.22;
+    const circlet = addShadowMesh(headPivot, new THREE.TorusGeometry(0.152, 0.018, 6, 18), mats.accent);
+    circlet.rotation.x = Math.PI * 0.5;
+    circlet.position.y = 0.29;
+    const earGroup = new THREE.Group();
+    earGroup.position.set(0, 0.23, 0);
+    headPivot.add(earGroup);
+    parts.ears = earGroup;
+    for (const side of [-1, 1]) {
+      const ear = addShadowMesh(earGroup, new THREE.ConeGeometry(0.036, 0.22, 6), mats.primary);
+      ear.position.set(side * 0.2, 0.02, -0.02);
+      ear.rotation.z = -side * 1.18;
+      ear.rotation.y = side * 0.25;
+      const eye = addShadowMesh(headPivot, new THREE.SphereGeometry(0.022, 8, 6), mats.emissive);
+      eye.position.set(side * 0.055, 0.22, 0.13);
+    }
+    tagPartName(earGroup, 'ears');
+    const quiver = addShadowMesh(torso, new THREE.CylinderGeometry(0.065, 0.055, 0.48, 8), mats.secondary);
+    quiver.position.set(0.14, 0.36, -0.22);
+    quiver.rotation.z = 0.38;
+  } else if (isDemon) {
+    const skull = addShadowMesh(headPivot, new THREE.DodecahedronGeometry(0.175, 1), mats.primary);
+    skull.position.y = 0.22;
+    for (const side of [-1, 1]) {
+      const horn = addShadowMesh(headPivot, new THREE.ConeGeometry(0.048, 0.36, 7), mats.darkMetal);
+      horn.position.set(side * 0.14, 0.42, -0.03);
+      horn.rotation.z = -side * 0.55;
+      horn.rotation.x = -0.35;
+      const eye = addShadowMesh(headPivot, new THREE.SphereGeometry(0.028, 8, 6), mats.emissive);
+      eye.position.set(side * 0.065, 0.23, 0.16);
+    }
+  } else if (isCyber) {
+    const head = addShadowMesh(headPivot, new THREE.SphereGeometry(0.15, 12, 10), mats.primary);
+    head.position.y = 0.22;
+    const shades = addShadowMesh(headPivot, new THREE.BoxGeometry(0.28, 0.065, 0.1), mats.emissive);
+    shades.position.set(0, 0.24, 0.13);
+    const collar = addShadowMesh(torso, new THREE.TorusGeometry(0.22, 0.045, 6, 16), mats.accent);
+    collar.rotation.x = Math.PI * 0.5;
+    collar.position.y = 0.54;
+  } else if (isSkeleton) {
+    const boneMat = markColorSlot(
+      new THREE.MeshStandardMaterial({ color: '#e7e2d5', roughness: 0.65, metalness: 0.08 }),
+      'albedo',
+    );
+    const skull = addShadowMesh(headPivot, new THREE.SphereGeometry(0.155, 10, 8), boneMat);
+    skull.position.y = 0.23;
+    const jaw = addShadowMesh(headPivot, new THREE.BoxGeometry(0.14, 0.09, 0.12), boneMat);
+    jaw.position.set(0, 0.11, 0.06);
+    for (const side of [-1, 1]) {
+      const sock = addShadowMesh(headPivot, new THREE.SphereGeometry(0.035, 8, 6), mats.darkMetal);
+      sock.position.set(side * 0.055, 0.24, 0.135);
+      const glint = addShadowMesh(headPivot, new THREE.SphereGeometry(0.015, 6, 6), mats.emissive);
+      glint.position.set(side * 0.055, 0.24, 0.162);
+    }
+    for (let i = 0; i < 3; i++) {
+      const rib = addShadowMesh(torso, new THREE.TorusGeometry(0.17, 0.02, 5, 12), boneMat);
+      rib.rotation.x = Math.PI * 0.5;
+      rib.position.y = 0.24 + i * 0.11;
+    }
   } else if (bp.archetype === 'mage') {
     const face = addShadowMesh(headPivot, new THREE.SphereGeometry(0.145, 12, 10), mats.darkMetal);
     face.position.y = 0.2;
@@ -467,6 +601,8 @@ function buildHumanoid(
     crest.position.set(0, 0.42, -0.04);
     crest.rotation.x = -0.25;
   }
+  tagPartName(torso, 'torso');
+  tagPartName(headPivot, 'head');
   sockets.head_socket = makeSocket(headPivot, 'head_socket', 0, 0.45, 0);
 
   // Shoulders, Pauldrons & Arms
@@ -510,6 +646,7 @@ function buildHumanoid(
     } else {
       sockets.hand_left_socket = makeSocket(shoulder, 'hand_left_socket', -0.05, -0.56, 0.16);
     }
+    tagPartName(shoulder, 'arms');
   }
 }
 
@@ -876,7 +1013,8 @@ function buildCar(
     sockets[key] = makeSocket(chassis, key, side, 0.28, -2.4);
   }
 
-  sockets.pilot_socket = makeSocket(chassis, 'pilot_socket', 0, 0.72, -0.05);
+  sockets.pilot_socket = makeSocket(chassis, 'pilot_socket', 0, 0.56, -0.05);
+  root.userData.closedCockpit = true;
 
   // 4 neon-rimmed wide wheels touching Y=0
   const tireGeo = new THREE.CylinderGeometry(0.38, 0.38, 0.34, 18);
@@ -972,8 +1110,9 @@ function buildShip(
     addShadowMesh(hullGroup, cannonGeo, mats.darkMetal).position.set(1.65, 1.55, cz);
   }
 
-  sockets.pilot_socket = makeSocket(hullGroup, 'pilot_socket', 0, 2.95, -2.0);
+  sockets.pilot_socket = makeSocket(hullGroup, 'pilot_socket', 0, 1.85, -1.3);
   sockets.turret_top = makeSocket(hullGroup, 'turret_top', 0, 3.0, 0.25);
+  root.userData.closedCockpit = false;
 }
 
 function buildSpaceship(
@@ -1077,7 +1216,117 @@ function buildSpaceship(
     parts[key] = flame;
     sockets[key] = makeSocket(ship, key, side, 0, -2.3);
   }
-  sockets.pilot_socket = makeSocket(ship, 'pilot_socket', 0, 0.36, 0.15);
+  sockets.pilot_socket = makeSocket(ship, 'pilot_socket', 0, 0.2, 0.15);
+  root.userData.closedCockpit = true;
+}
+
+function buildMotorcycle(
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  const chassis = new THREE.Group();
+  chassis.position.set(0, 0.42, 0);
+  chassis.userData.baseY = 0.42;
+  root.add(chassis);
+  parts.chassis = chassis;
+
+  addShadowMesh(chassis, new THREE.BoxGeometry(0.46, 0.42, 1.85), mats.primary).position.set(0, 0.26, 0);
+  const fairing = addShadowMesh(chassis, new THREE.ConeGeometry(0.32, 0.85, 8), mats.accent);
+  fairing.rotation.x = Math.PI * 0.42;
+  fairing.position.set(0, 0.56, 0.92);
+  addShadowMesh(chassis, new THREE.BoxGeometry(0.38, 0.12, 0.72), mats.darkMetal).position.set(0, 0.48, -0.25);
+  addShadowMesh(chassis, new THREE.BoxGeometry(0.76, 0.06, 0.08), mats.darkMetal).position.set(0, 0.72, 0.65);
+  addShadowMesh(chassis, new THREE.BoxGeometry(0.3, 0.09, 0.06), mats.emissive).position.set(0, 0.58, 1.24);
+  const exGeo = new THREE.ConeGeometry(0.08, 0.42, 8);
+  exGeo.rotateX(-Math.PI * 0.5);
+  const flame = addShadowMesh(chassis, exGeo, mats.emissive);
+  flame.position.set(0, 0.18, -1.25);
+  parts.thruster_left = flame;
+
+  const tireGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.22, 18);
+  tireGeo.rotateZ(Math.PI * 0.5);
+  const rimGeo = new THREE.TorusGeometry(0.28, 0.028, 6, 18);
+  rimGeo.rotateY(Math.PI * 0.5);
+  for (const [key, wz] of [
+    ['wheel_f', 1.05],
+    ['wheel_r', -1.05],
+  ] as const) {
+    const w = new THREE.Group();
+    w.position.set(0, 0.42, wz);
+    root.add(w);
+    parts[key] = w;
+    addShadowMesh(w, tireGeo, mats.darkMetal);
+    addShadowMesh(w, rimGeo, mats.emissive).position.x = 0.11;
+    addShadowMesh(w, rimGeo, mats.emissive).position.x = -0.11;
+  }
+
+  sockets.pilot_socket = makeSocket(chassis, 'pilot_socket', 0, 0.64, -0.18);
+  root.userData.closedCockpit = false;
+}
+
+function buildTank(
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  const hull = new THREE.Group();
+  hull.position.set(0, 0.55, 0);
+  root.add(hull);
+  parts.chassis = hull;
+  hull.userData.baseY = 0.55;
+
+  addShadowMesh(hull, new THREE.BoxGeometry(2.4, 0.68, 3.8), mats.primary).position.y = 0.25;
+  for (const side of [-1.22, 1.22]) {
+    addShadowMesh(hull, new THREE.BoxGeometry(0.58, 0.64, 4.15), mats.darkMetal).position.set(side, 0, 0);
+    addShadowMesh(hull, new THREE.BoxGeometry(0.62, 0.12, 3.4), mats.accent).position.set(side, 0.36, 0);
+  }
+  const turret = new THREE.Group();
+  turret.position.set(0, 0.78, -0.15);
+  hull.add(turret);
+  parts.turret = turret;
+  addShadowMesh(turret, new THREE.BoxGeometry(1.55, 0.54, 1.68), mats.secondary);
+  const barrel = addShadowMesh(turret, new THREE.CylinderGeometry(0.11, 0.14, 2.75, 10), mats.darkMetal);
+  barrel.rotation.x = Math.PI * 0.5;
+  barrel.position.set(0, 0.04, 1.95);
+  addShadowMesh(turret, new THREE.TorusGeometry(0.13, 0.03, 6, 12), mats.emissive).position.set(0, 0.04, 3.25);
+
+  sockets.pilot_socket = makeSocket(hull, 'pilot_socket', 0, 0.45, -0.15);
+  sockets.turret_top = makeSocket(turret, 'turret_top', 0, 0.4, 0);
+  root.userData.closedCockpit = true;
+}
+
+function buildPlane(
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  const plane = new THREE.Group();
+  plane.position.set(0, 1.15, 0);
+  root.add(plane);
+  parts.body = plane;
+
+  const fuse = addShadowMesh(plane, new THREE.CapsuleGeometry(0.45, 2.8, 8, 12), mats.primary);
+  fuse.rotation.x = Math.PI * 0.5;
+  addShadowMesh(plane, new THREE.BoxGeometry(6.6, 0.12, 1.15), mats.primary).position.set(0, 0.05, 0.25);
+  addShadowMesh(plane, new THREE.BoxGeometry(2.3, 0.1, 0.72), mats.accent).position.set(0, 0.08, -1.75);
+  addShadowMesh(plane, new THREE.BoxGeometry(0.12, 1.1, 0.9), mats.accent).position.set(0, 0.56, -1.75);
+  const canopy = addShadowMesh(plane, new THREE.SphereGeometry(0.44, 12, 10), mats.glass);
+  canopy.scale.set(0.86, 0.65, 1.6);
+  canopy.position.set(0, 0.36, 0.1);
+
+  const propPivot = new THREE.Group();
+  propPivot.position.set(0, 0, 1.92);
+  plane.add(propPivot);
+  parts.propeller = propPivot;
+  addShadowMesh(propPivot, new THREE.BoxGeometry(1.75, 0.14, 0.06), mats.darkMetal);
+  addShadowMesh(propPivot, new THREE.ConeGeometry(0.16, 0.34, 8), mats.accent).rotation.x = Math.PI * 0.5;
+
+  sockets.pilot_socket = makeSocket(plane, 'pilot_socket', 0, 0.22, 0.1);
+  root.userData.closedCockpit = true;
 }
 
 function buildWeaponOrProp(
@@ -1140,6 +1389,30 @@ function buildWeaponOrProp(
       tsuba.position.y = 0.27;
       addShadowMesh(root, new THREE.CylinderGeometry(0.026, 0.03, 0.28, 8), mats.secondary).position.y = 0.13;
       addShadowMesh(root, new THREE.CylinderGeometry(0.033, 0.033, 0.035, 8), mats.accent).position.y = 0.0;
+      return;
+    }
+
+    if (bp.weaponCategory === 'bow' || idLow.includes('bow') || idLow.includes('arco')) {
+      const arc = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(0, -0.78, -0.05),
+        new THREE.Vector3(0, -0.35, 0.24),
+        new THREE.Vector3(0, 0, 0.16),
+        new THREE.Vector3(0, 0.35, 0.24),
+        new THREE.Vector3(0, 0.78, -0.05),
+      ]);
+      addShadowMesh(root, new THREE.TubeGeometry(arc, 18, 0.036, 8, false), mats.primary);
+      addShadowMesh(root, new THREE.CylinderGeometry(0.008, 0.008, 1.56, 6), mats.emissive).position.set(0, 0, -0.05);
+      addShadowMesh(root, new THREE.BoxGeometry(0.09, 0.16, 0.09), mats.accent).position.set(0, 0, 0.16);
+      return;
+    }
+
+    if (bp.weaponCategory === 'gun' || idLow.includes('gun') || idLow.includes('rifle') || idLow.includes('blaster')) {
+      addShadowMesh(root, new THREE.BoxGeometry(0.12, 0.2, 0.96), mats.darkMetal).position.set(0, 0.18, 0.28);
+      addShadowMesh(root, new THREE.BoxGeometry(0.14, 0.1, 0.56), mats.primary).position.set(0, 0.26, 0.22);
+      addShadowMesh(root, new THREE.CylinderGeometry(0.03, 0.035, 0.65, 8), mats.accent).rotation.x = Math.PI * 0.5;
+      root.children[root.children.length - 1].position.set(0, 0.22, 0.85);
+      addShadowMesh(root, new THREE.BoxGeometry(0.05, 0.045, 0.72), mats.emissive).position.set(0, 0.28, 0.56);
+      addShadowMesh(root, new THREE.BoxGeometry(0.09, 0.24, 0.12), mats.secondary).position.set(0, 0.02, 0.02);
       return;
     }
 
@@ -1219,17 +1492,6 @@ function buildWeaponOrProp(
   addShadowMesh(root, new THREE.DodecahedronGeometry(0.45, 0), mats.primary).position.y = 0.45;
 }
 
-const GLB_ANIM_PATTERNS: Array<{ state: AnimationState; patterns: RegExp[] }> = [
-  { state: 'idle', patterns: [/idle/i, /stand/i, /breath/i, /rest/i] },
-  { state: 'walk', patterns: [/walk/i, /march/i, /trot/i] },
-  { state: 'run', patterns: [/run/i, /sprint/i, /jog/i] },
-  { state: 'gallop', patterns: [/gallop/i, /canter/i] },
-  { state: 'fly', patterns: [/fly/i, /flap/i, /glide/i, /hover/i] },
-  { state: 'primary_attack', patterns: [/attack/i, /slash/i, /swing/i, /strike/i, /punch/i, /bite/i] },
-  { state: 'hit_react', patterns: [/hit/i, /hurt/i, /damage/i, /stagger/i] },
-  { state: 'death', patterns: [/death/i, /die/i, /fall/i, /dead/i] },
-];
-
 function cloneGlbInstance(template: THREE.Object3D): THREE.Object3D {
   let hasSkinned = false;
   template.traverse((obj) => {
@@ -1244,10 +1506,24 @@ function cloneGlbInstance(template: THREE.Object3D): THREE.Object3D {
         obj.geometry.userData.sharedGlb = true;
       }
       // Clone materials per instance so updateMaterial() / hitFlash / dispose() stay isolated.
+      const cloneAndTag = (m: THREE.Material): THREE.Material => {
+        const cm = m.clone();
+        if (cm instanceof THREE.MeshStandardMaterial) {
+          if (cm.map) {
+            cm.userData.isGlbTexture = true;
+            cm.userData.originalMap = cm.map;
+            obj.userData.isGlbTexture = true;
+          }
+          if (!cm.userData.originalColor) {
+            cm.userData.originalColor = cm.color.clone();
+          }
+        }
+        return cm;
+      };
       if (Array.isArray(obj.material)) {
-        obj.material = obj.material.map((m) => m.clone());
+        obj.material = obj.material.map(cloneAndTag);
       } else if (obj.material) {
-        obj.material = obj.material.clone();
+        obj.material = cloneAndTag(obj.material);
       }
       obj.castShadow = true;
       obj.receiveShadow = true;
@@ -1259,23 +1535,205 @@ function cloneGlbInstance(template: THREE.Object3D): THREE.Object3D {
 function bindGlbAnimations(
   cloned: THREE.Object3D,
   animations?: THREE.AnimationClip[],
-): { mixer?: THREE.AnimationMixer; clips?: Record<string, THREE.AnimationAction> } {
+): {
+  mixer?: THREE.AnimationMixer;
+  clips?: Record<string, THREE.AnimationAction>;
+  mappedAnimations?: Record<string, string>;
+} {
   if (!animations || animations.length === 0) return {};
+  const retargeted = retargetClipsToSkeleton(animations, cloned);
+  const finalClips = retargeted.length > 0 ? retargeted : animations;
+  const mappedAnimations = scoreAndMapAnimations(finalClips);
   const mixer = new THREE.AnimationMixer(cloned);
   const clips: Record<string, THREE.AnimationAction> = {};
-  for (const clip of animations) {
-    for (const rule of GLB_ANIM_PATTERNS) {
-      if (clips[rule.state]) continue;
-      if (rule.patterns.some((re) => re.test(clip.name))) {
-        clips[rule.state] = mixer.clipAction(clip);
-      }
-    }
+
+  const byName = new Map<string, THREE.AnimationClip>();
+  for (const clip of finalClips) {
+    byName.set(clip.name, clip);
+    clips[clip.name] = mixer.clipAction(clip);
   }
-  if (!clips.idle && animations[0]) {
-    clips.idle = mixer.clipAction(animations[0]);
+  for (const [stateKey, clipName] of Object.entries(mappedAnimations)) {
+    const clip = byName.get(clipName);
+    if (clip) clips[stateKey] = mixer.clipAction(clip);
+  }
+  if (!clips.idle && finalClips[0]) {
+    clips.idle = mixer.clipAction(finalClips[0]);
   }
   clips.idle?.play();
-  return { mixer, clips };
+  cloned.userData.animClips = finalClips;
+  cloned.userData.mappedAnimations = mappedAnimations;
+  return { mixer, clips, mappedAnimations };
+}
+
+function detectSkeletonInObject(obj: THREE.Object3D): { hasSkeleton: boolean; bones: string[] } {
+  const bones: string[] = [];
+  let hasSkinned = false;
+  obj.traverse((child) => {
+    if (child instanceof THREE.SkinnedMesh) hasSkinned = true;
+    if (child instanceof THREE.Bone || child.type === 'Bone') bones.push(child.name);
+  });
+  return { hasSkeleton: hasSkinned || bones.length > 0, bones };
+}
+
+function applyPartScales(
+  parts: Record<string, THREE.Object3D>,
+  partScales?: PlayerBlueprint['partScales'],
+): void {
+  if (!partScales) return;
+  if (parts.head) parts.head.scale.setScalar(partScales.head);
+  if (parts.ears) parts.ears.scale.setScalar(partScales.ears);
+  if (parts.torso) parts.torso.scale.setScalar(partScales.torso);
+  if (parts.arm_left) parts.arm_left.scale.setScalar(partScales.arms);
+  if (parts.arm_right) parts.arm_right.scale.setScalar(partScales.arms);
+  if (parts.leg_left) parts.leg_left.scale.setScalar(partScales.legs);
+  if (parts.leg_right) parts.leg_right.scale.setScalar(partScales.legs);
+}
+
+function attachModularAccessories(
+  accessories: PlayerBlueprint['modularAccessories'],
+  root: THREE.Group,
+  sockets: Partial<Record<SocketName, THREE.Object3D>>,
+  parts: Record<string, THREE.Object3D>,
+  mats: MaterialBundle,
+): void {
+  if (!accessories || accessories.length === 0) return;
+  const headParent = sockets.head_socket ?? parts.head ?? root;
+  const backParent = sockets.back_socket ?? parts.torso ?? root;
+
+  for (const acc of accessories) {
+    const g = new THREE.Group();
+    g.name = `accessory_${acc}`;
+    switch (acc) {
+      case 'hat': {
+        const brim = addShadowMesh(g, new THREE.CylinderGeometry(0.32, 0.34, 0.04, 16), mats.secondary);
+        const crown = addShadowMesh(g, new THREE.ConeGeometry(0.18, 0.44, 12), mats.secondary);
+        crown.position.y = 0.22;
+        g.add(brim, crown);
+        headParent.add(g);
+        tagPartName(g, 'accessory');
+        break;
+      }
+      case 'crown': {
+        const band = addShadowMesh(g, new THREE.CylinderGeometry(0.18, 0.16, 0.11, 8), mats.accent);
+        band.position.y = 0.04;
+        for (let i = 0; i < 4; i++) {
+          const a = (i / 4) * Math.PI * 2;
+          const pt = addShadowMesh(g, new THREE.ConeGeometry(0.04, 0.14, 4), mats.emissive);
+          pt.position.set(Math.cos(a) * 0.16, 0.14, Math.sin(a) * 0.16);
+        }
+        headParent.add(g);
+        tagPartName(g, 'accessory');
+        break;
+      }
+      case 'ears': {
+        for (const side of [-1, 1]) {
+          const ear = addShadowMesh(g, new THREE.ConeGeometry(0.045, 0.24, 6), mats.accent);
+          ear.position.set(side * 0.18, -0.08, 0);
+          ear.rotation.z = -side * 0.65;
+        }
+        headParent.add(g);
+        tagPartName(g, 'ears');
+        parts.ears = g;
+        break;
+      }
+      case 'horns': {
+        for (const side of [-1, 1]) {
+          const horn = addShadowMesh(g, new THREE.ConeGeometry(0.045, 0.3, 7), mats.darkMetal);
+          horn.position.set(side * 0.16, 0.06, 0.02);
+          horn.rotation.z = -side * 0.55;
+          horn.rotation.x = -0.25;
+        }
+        headParent.add(g);
+        tagPartName(g, 'accessory');
+        break;
+      }
+      case 'halo': {
+        const ring = addShadowMesh(g, new THREE.TorusGeometry(0.24, 0.024, 8, 24), mats.emissive);
+        ring.rotation.x = Math.PI * 0.5;
+        ring.position.y = 0.2;
+        headParent.add(g);
+        tagPartName(g, 'accessory');
+        break;
+      }
+      case 'visor': {
+        const bar = addShadowMesh(g, new THREE.BoxGeometry(0.28, 0.065, 0.08), mats.emissive);
+        bar.position.set(0, -0.18, 0.16);
+        headParent.add(g);
+        tagPartName(g, 'accessory');
+        break;
+      }
+      case 'wings': {
+        const wGeo = buildWingGeometry(1.15, 0.52);
+        for (const side of [-1, 1]) {
+          const w = addShadowMesh(g, wGeo, mats.accent);
+          w.position.set(side * 0.14, 0.06, -0.08);
+          w.rotation.y = side * 0.42;
+          w.scale.x = side;
+        }
+        backParent.add(g);
+        tagPartName(g, 'accessory');
+        break;
+      }
+      case 'jetpack': {
+        for (const side of [-0.14, 0.14]) {
+          addShadowMesh(g, new THREE.CylinderGeometry(0.075, 0.09, 0.46, 10), mats.darkMetal).position.set(side, 0, -0.08);
+          const nozzle = addShadowMesh(g, new THREE.ConeGeometry(0.06, 0.22, 8), mats.emissive);
+          nozzle.rotation.x = Math.PI;
+          nozzle.position.set(side, -0.32, -0.08);
+        }
+        backParent.add(g);
+        tagPartName(g, 'accessory');
+        break;
+      }
+    }
+    parts[`acc_${acc}`] = g;
+  }
+}
+
+function applySlotAwareMaterialUpdate(
+  mat: THREE.Material,
+  spec: Partial<PbrMaterialSpec>,
+  forceTintGlb = false,
+): void {
+  if (!(mat instanceof THREE.MeshStandardMaterial)) return;
+  const isGlbTex = Boolean(mat.userData.isGlbTexture);
+  if (isGlbTex) {
+    if (!forceTintGlb) {
+      if (mat.userData.originalMap instanceof THREE.Texture && mat.map !== mat.userData.originalMap) {
+        mat.map = mat.userData.originalMap;
+        mat.needsUpdate = true;
+      }
+      if (mat.userData.originalColor instanceof THREE.Color) {
+        mat.color.copy(mat.userData.originalColor);
+      }
+      if (spec.metalness !== undefined) mat.metalness = Math.max(0, Math.min(1, spec.metalness));
+      if (spec.roughness !== undefined) mat.roughness = Math.max(0.04, Math.min(1, spec.roughness));
+      if (spec.emissiveIntensity !== undefined) mat.emissiveIntensity = Math.max(0, Math.min(4.0, spec.emissiveIntensity));
+      return;
+    }
+    if (spec.albedo !== undefined) mat.color.set(spec.albedo);
+    updateMaterialUniforms(mat, { ...spec });
+    return;
+  }
+
+  const slot = (mat.userData.colorSlot as string | undefined) ?? 'albedo';
+  const filtered: Partial<PbrMaterialSpec> = {
+    metalness: spec.metalness,
+    roughness: spec.roughness,
+    clearcoat: spec.clearcoat,
+    fresnelRim: spec.fresnelRim,
+    emissiveIntensity: slot === 'darkMetal' ? 0 : spec.emissiveIntensity,
+  };
+  if (slot === 'albedo' && spec.albedo !== undefined) filtered.albedo = spec.albedo;
+  else if (slot === 'secondaryColor' && spec.secondaryColor !== undefined) filtered.albedo = spec.secondaryColor;
+  else if (slot === 'accentColor' && spec.accentColor !== undefined) {
+    filtered.albedo = spec.accentColor;
+    filtered.emissive = spec.accentColor;
+  } else if (slot === 'emissive' && spec.emissive !== undefined) {
+    filtered.albedo = spec.emissive;
+    filtered.emissive = spec.emissive;
+  }
+  updateMaterialUniforms(mat, filtered);
 }
 
 function finalizeBuiltAsset(
@@ -1287,9 +1745,13 @@ function finalizeBuiltAsset(
   auraMesh?: THREE.Object3D,
   mixer?: THREE.AnimationMixer,
   clips?: Record<string, THREE.AnimationAction>,
+  mappedAnimations?: Record<string, string>,
+  hasExternalGlb = false,
+  hasSkeleton = false,
 ): BuiltAsset {
-  const matRefs = [mats.primary, mats.secondary, mats.accent, mats.emissive];
+  const matRefs = [mats.primary, mats.secondary, mats.accent, mats.emissive, mats.darkMetal];
   const clonedGlb = parts.custom_glb;
+  const closedCockpit = Boolean(root.userData.closedCockpit);
 
   return {
     root,
@@ -1298,16 +1760,21 @@ function finalizeBuiltAsset(
     rigPreset,
     mixer,
     clips,
+    mappedAnimations,
+    hasExternalGlb,
+    hasSkeleton,
+    closedCockpit,
     auraMesh,
-    updateMaterial(spec: Partial<PbrMaterialSpec>) {
+    updateMaterial(spec: Partial<PbrMaterialSpec>, opts?: { forceTintGlb?: boolean }) {
+      const forceTint = Boolean(opts?.forceTintGlb);
       for (const m of matRefs) {
-        updateMaterialUniforms(m, spec);
+        applySlotAwareMaterialUpdate(m, spec, forceTint);
       }
       if (clonedGlb) {
         clonedGlb.traverse((child) => {
           if (child instanceof THREE.Mesh) {
             const list = Array.isArray(child.material) ? child.material : [child.material];
-            for (const cm of list) updateMaterialUniforms(cm, spec);
+            for (const cm of list) applySlotAwareMaterialUpdate(cm, spec, forceTint);
           }
         });
       }
@@ -1319,7 +1786,6 @@ function finalizeBuiltAsset(
       }
       root.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
-          // Never dispose geometry shared across GLB clones.
           if (obj.geometry && !obj.geometry.userData.sharedGlb) {
             obj.geometry.dispose();
           }
@@ -1354,14 +1820,32 @@ export function buildItemVisual(
   const mats = makeMaterialBundle(bp.material);
   let mixer: THREE.AnimationMixer | undefined;
   let clips: Record<string, THREE.AnimationAction> | undefined;
+  let mappedAnimations: Record<string, string> | undefined;
+  let hasExternalGlb = false;
+  let hasSkeleton = false;
 
   if (customGlbRoot) {
     const clone = cloneGlbInstance(customGlbRoot);
     root.add(clone);
     parts.custom_glb = clone;
+    hasExternalGlb = true;
+    hasSkeleton = detectSkeletonInObject(clone).hasSkeleton;
     const bound = bindGlbAnimations(clone, customGlbAnimations);
     mixer = bound.mixer;
     clips = bound.clips;
+    mappedAnimations = bound.mappedAnimations;
+    if (bp.vehicleClass === 'car' || bp.vehicleClass === 'tank' || bp.vehicleClass === 'spaceship' || bp.vehicleClass === 'plane' || bp.vehicleClass === 'mech') {
+      root.userData.closedCockpit = true;
+    }
+  } else if (bp.vehicleClass === 'motorcycle') {
+    buildMotorcycle(root, sockets, parts, mats);
+  } else if (bp.vehicleClass === 'tank') {
+    buildTank(root, sockets, parts, mats);
+  } else if (bp.vehicleClass === 'plane') {
+    buildPlane(root, sockets, parts, mats);
+  } else if (bp.vehicleClass === 'mech') {
+    buildMech(root, sockets, parts, mats);
+    root.userData.closedCockpit = true;
   } else if (bp.rigPreset === 'vehicle_wheel_v1' || bp.vehicleClass === 'car') {
     buildCar(root, sockets, parts, mats);
   } else if (bp.rigPreset === 'ship_v1' || bp.vehicleClass === 'ship') {
@@ -1375,7 +1859,19 @@ export function buildItemVisual(
   attachCustomParts(bp.parts ?? [], root, sockets, parts, mats);
   groundAndScale(root, bp.scale);
 
-  return finalizeBuiltAsset(root, sockets, parts, bp.rigPreset, mats, undefined, mixer, clips);
+  return finalizeBuiltAsset(
+    root,
+    sockets,
+    parts,
+    bp.rigPreset,
+    mats,
+    undefined,
+    mixer,
+    clips,
+    mappedAnimations,
+    hasExternalGlb,
+    hasSkeleton,
+  );
 }
 
 export function buildPlayerVisual(
@@ -1391,14 +1887,27 @@ export function buildPlayerVisual(
   const mats = makeMaterialBundle(bp.material);
   let mixer: THREE.AnimationMixer | undefined;
   let clips: Record<string, THREE.AnimationAction> | undefined;
+  let mappedAnimations: Record<string, string> | undefined;
+  let hasExternalGlb = false;
+  let hasSkeleton = false;
 
   if (customGlbRoot) {
     const clone = cloneGlbInstance(customGlbRoot);
     root.add(clone);
     parts.custom_glb = clone;
+    hasExternalGlb = true;
+    const skel = detectSkeletonInObject(clone);
+    hasSkeleton = skel.hasSkeleton;
+    root.userData.hasExternalGlb = true;
+    root.userData.hasSkeleton = hasSkeleton;
+    root.userData.detectedRigId = detectRigId(skel.bones);
+
     const bound = bindGlbAnimations(clone, customGlbAnimations);
     mixer = bound.mixer;
     clips = bound.clips;
+    mappedAnimations = bound.mappedAnimations;
+    root.userData.animClips = clone.userData.animClips;
+    root.userData.mappedAnimations = mappedAnimations;
 
     // Bind any existing standard sockets detected inside the imported GLB clone
     const knownSockets: SocketName[] = [
@@ -1453,6 +1962,8 @@ export function buildPlayerVisual(
     }
   }
 
+  applyPartScales(parts, bp.partScales);
+  attachModularAccessories(bp.modularAccessories, root, sockets, parts, mats);
   attachCustomParts(bp.extraParts ?? [], root, sockets, parts, mats);
 
   // Attach equipped items into their respective sockets
@@ -1460,6 +1971,7 @@ export function buildPlayerVisual(
     const targetSocket = item.socket ? sockets[item.socket] : sockets.hand_right_socket;
     if (!targetSocket) continue;
     const itemAsset = buildItemVisual(item);
+    tagPartName(itemAsset.root, 'weapon');
     if (item.socket === 'hand_right_socket') {
       itemAsset.root.rotation.set(Math.PI * 0.42, 0, 0);
     } else if (item.socket === 'hand_left_socket') {
@@ -1478,7 +1990,19 @@ export function buildPlayerVisual(
 
   groundAndScale(root, bp.scale);
 
-  return finalizeBuiltAsset(root, sockets, parts, bp.rigPreset, mats, auraMesh, mixer, clips);
+  return finalizeBuiltAsset(
+    root,
+    sockets,
+    parts,
+    bp.rigPreset,
+    mats,
+    auraMesh,
+    mixer,
+    clips,
+    mappedAnimations,
+    hasExternalGlb,
+    hasSkeleton,
+  );
 }
 
 export function buildLootBeacon(itemName: string, element: ElementType): THREE.Group {

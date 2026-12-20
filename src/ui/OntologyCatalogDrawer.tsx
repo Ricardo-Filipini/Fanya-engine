@@ -16,11 +16,13 @@ export interface OntologyCatalogDrawerProps {
   blueprints: BlueprintEnvelope[];
   onClose: () => void;
   onPlayWorld: (worldId: string) => void;
-  onSpawn: (blueprintId: string) => void;
+  onSpawnBatch: (blueprintId: string, count: number) => number;
   onOpenStudio: (blueprintId: string) => void;
   onFork: (blueprintId: string) => void;
   onStartEvent: (eventId: string) => void;
 }
+
+type SourceFilter = 'all' | 'cc0' | 'community' | 'fork';
 
 const LAYERS: Array<{ kind: BlueprintKind; label: string }> = [
   { kind: 'world', label: 'Mundos' },
@@ -31,18 +33,30 @@ const LAYERS: Array<{ kind: BlueprintKind; label: string }> = [
   { kind: 'event', label: 'Eventos' },
 ];
 
+const SOURCE_FILTERS: Array<{ id: SourceFilter; label: string }> = [
+  { id: 'all', label: 'Todos' },
+  { id: 'cc0', label: 'CC0' },
+  { id: 'community', label: 'Comunidade' },
+  { id: 'fork', label: 'Fork' },
+];
+
+const BATCH_COUNTS = [1, 3, 5] as const;
+
 export function OntologyCatalogDrawer({
   open,
   blueprints,
   onClose,
   onPlayWorld,
-  onSpawn,
+  onSpawnBatch,
   onOpenStudio,
   onFork,
   onStartEvent,
 }: OntologyCatalogDrawerProps) {
   const [activeLayer, setActiveLayer] = useState<BlueprintKind>('player');
   const [query, setQuery] = useState('');
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
+  const [batchCount, setBatchCount] = useState<number>(1);
+  const [addedFeedback, setAddedFeedback] = useState<Record<string, number>>({});
   const dialogRef = useNativeModalDialog(open, onClose);
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -84,6 +98,12 @@ export function OntologyCatalogDrawer({
     return blueprints
       .filter((bp) => bp.kind === activeLayer)
       .filter((bp) => {
+        if (sourceFilter === 'cc0') return bp.license === 'CC0';
+        if (sourceFilter === 'fork') return Boolean(bp.parentId);
+        if (sourceFilter === 'community') return bp.ownerId !== 'fanya-system';
+        return true;
+      })
+      .filter((bp) => {
         if (!q) return true;
         const hay = `${bp.name} ${bp.description} ${bp.tags.join(' ')} ${bp.id}`
           .toLowerCase()
@@ -91,7 +111,7 @@ export function OntologyCatalogDrawer({
           .replace(/[\u0300-\u036f]/g, '');
         return hay.includes(q);
       });
-  }, [blueprints, activeLayer, query]);
+  }, [blueprints, activeLayer, query, sourceFilter]);
 
   return (
     <dialog
@@ -109,7 +129,10 @@ export function OntologyCatalogDrawer({
             Ontologia unificada com linhagem de forks: Mundo → Cenário → Player → Item → Habilidade → Evento.
           </p>
         </div>
-        <form method="dialog">
+        <form method="dialog" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <button type="submit" className="btn btn-primary btn-sm">
+            Voltar ao Jogo
+          </button>
           <button type="submit" className="btn btn-icon btn-ghost" aria-label="Fechar catálogo">
             <X size={18} aria-hidden="true" />
           </button>
@@ -146,23 +169,56 @@ export function OntologyCatalogDrawer({
         aria-labelledby={`catalog-tab-${activeLayer}`}
         className="dialog-body fanya-scroll"
       >
-        <label className="field" style={{ position: 'relative' }}>
-          <span className="sr-only">Buscar no catálogo</span>
-          <Search
-            size={15}
-            aria-hidden="true"
-            style={{ position: 'absolute', left: 10, top: 11, color: 'var(--ink-dim)' }}
-          />
-          <input
-            type="search"
-            className="input"
-            style={{ paddingLeft: 34 }}
-            placeholder={`Buscar em ${LAYERS.find((l) => l.kind === activeLayer)?.label ?? 'catálogo'}...`}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            autoFocus
-          />
-        </label>
+        <div className="catalog-toolbar">
+          <label className="field" style={{ position: 'relative', flex: 1, minWidth: 180 }}>
+            <span className="sr-only">Buscar no catálogo</span>
+            <Search
+              size={15}
+              aria-hidden="true"
+              style={{ position: 'absolute', left: 10, top: 11, color: 'var(--ink-dim)' }}
+            />
+            <input
+              type="search"
+              className="input"
+              style={{ paddingLeft: 34 }}
+              placeholder={`Buscar em ${LAYERS.find((l) => l.kind === activeLayer)?.label ?? 'catálogo'}...`}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              autoFocus
+            />
+          </label>
+
+          {(activeLayer === 'player' || activeLayer === 'item') && (
+            <div className="catalog-batch-pills" role="group" aria-label="Quantidade ao invocar">
+              <span style={{ fontSize: '0.7rem', color: 'var(--ink-muted)' }}>Lote:</span>
+              {BATCH_COUNTS.map((cnt) => (
+                <button
+                  key={cnt}
+                  type="button"
+                  className="chip chip-btn mono"
+                  aria-pressed={batchCount === cnt}
+                  onClick={() => setBatchCount(cnt)}
+                >
+                  ×{cnt}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="studio-chip-grid" role="group" aria-label="Filtrar origem">
+          {SOURCE_FILTERS.map((sf) => (
+            <button
+              key={sf.id}
+              type="button"
+              className="chip chip-btn"
+              aria-pressed={sourceFilter === sf.id}
+              onClick={() => setSourceFilter(sf.id)}
+            >
+              {sf.label}
+            </button>
+          ))}
+        </div>
 
         {filtered.length === 0 ? (
           <p style={{ color: 'var(--ink-muted)', margin: '8px 0' }}>
@@ -181,6 +237,9 @@ export function OntologyCatalogDrawer({
                       <img src={bp.thumbnailUrl} alt={bp.name} className="catalog-card-thumb" />
                     )}
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {bp.license === 'CC0' && (
+                        <span className="chip chip-success mono">CC0</span>
+                      )}
                       {parentName && (
                         <span className="chip chip-amber">Fork de {parentName}</span>
                       )}
@@ -191,6 +250,9 @@ export function OntologyCatalogDrawer({
                       )}
                       {bp.glbStoragePath && (
                         <span className="chip mono">.GLB</span>
+                      )}
+                      {addedFeedback[bp.id] && (
+                        <span className="chip chip-cyan mono">+{addedFeedback[bp.id]} adicionados!</span>
                       )}
                     </div>
                     <div>
@@ -225,12 +287,18 @@ export function OntologyCatalogDrawer({
                           type="button"
                           className="btn btn-primary btn-sm"
                           onClick={() => {
-                            onSpawn(bp.id);
-                            onClose();
+                            // Keep catalog open so creators can spawn multiple assets smoothly!
+                            const added = onSpawnBatch(bp.id, batchCount);
+                            if (added > 0) {
+                              setAddedFeedback((prev) => ({
+                                ...prev,
+                                [bp.id]: (prev[bp.id] ?? 0) + added,
+                              }));
+                            }
                           }}
                         >
                           <Plus size={12} aria-hidden="true" />
-                          Invocar
+                          Invocar ×{batchCount}
                         </button>
                         <button
                           type="button"

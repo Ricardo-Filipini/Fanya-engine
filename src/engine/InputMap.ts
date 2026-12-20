@@ -35,6 +35,9 @@ export interface InputActionCallbacks {
   isStudioActive?: () => boolean;
   onAttack?: () => void;
   onAbilitySlot?: (slotIndex: number) => void;
+  onAbilityAimStart?: (slotIndex: number) => void;
+  onAbilityAimRelease?: (slotIndex: number) => void;
+  onAbilityAimCancel?: () => void;
   onDashSpecial?: () => void;
   onMountToggle?: () => void;
   onPossessNext?: () => void;
@@ -135,6 +138,10 @@ export class InputMap {
   private lastEmittedKey = '';
   private lastGamepadName: string | null = null;
   private lastGamepadCount = 0;
+  private lastPinchDist: number | null = null;
+  private isPinching = false;
+  private aimActiveSlot: number | null = null;
+  private aimPressedAt = 0;
 
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     const { editable, interactive } = isEditableOrInteractive(e.target);
@@ -165,22 +172,31 @@ export class InputMap {
     this.keys.add(code);
     if (!firstPress) return;
 
+    if (code === 'Escape' && this.aimActiveSlot !== null) {
+      e.preventDefault();
+      this.aimActiveSlot = null;
+      this.callbacks.onAbilityAimCancel?.();
+      return;
+    }
+
     switch (code) {
       case 'KeyF':
         this.callbacks.onAttack?.();
         break;
       case 'Digit1':
-        this.callbacks.onAbilitySlot?.(0);
-        break;
       case 'Digit2':
-        this.callbacks.onAbilitySlot?.(1);
-        break;
       case 'Digit3':
-        this.callbacks.onAbilitySlot?.(2);
+      case 'Digit4': {
+        const slotIdx = Number(code.charAt(5)) - 1;
+        if (this.callbacks.onAbilityAimStart || this.callbacks.onAbilityAimRelease) {
+          this.aimActiveSlot = slotIdx;
+          this.aimPressedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          this.callbacks.onAbilityAimStart?.(slotIdx);
+        } else {
+          this.callbacks.onAbilitySlot?.(slotIdx);
+        }
         break;
-      case 'Digit4':
-        this.callbacks.onAbilitySlot?.(3);
-        break;
+      }
       case 'KeyQ':
         this.callbacks.onDashSpecial?.();
         break;
@@ -203,12 +219,61 @@ export class InputMap {
   };
 
   private readonly handleKeyUp = (e: KeyboardEvent): void => {
-    this.keys.delete(e.code);
+    const code = e.code;
+    this.keys.delete(code);
+    if (code === 'Digit1' || code === 'Digit2' || code === 'Digit3' || code === 'Digit4') {
+      const slotIdx = Number(code.charAt(5)) - 1;
+      if (this.aimActiveSlot === slotIdx) {
+        this.aimActiveSlot = null;
+        if (this.callbacks.onAbilityAimRelease) {
+          this.callbacks.onAbilityAimRelease(slotIdx);
+        } else {
+          // Quick tap fallback if only onAbilitySlot is wired
+          const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this.aimPressedAt;
+          if (elapsed < 350) this.callbacks.onAbilitySlot?.(slotIdx);
+        }
+      }
+    }
   };
 
   private readonly handleBlur = (): void => {
     this.keys.clear();
     this.resetTransientStates();
+  };
+
+  private readonly handleTouchStart = (e: TouchEvent): void => {
+    this.noteDeviceActivity('touch');
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      this.lastPinchDist = Math.hypot(dx, dy);
+      this.isPinching = true;
+      this.pointerDown = false;
+      this.dragging = false;
+    }
+  };
+
+  private readonly handleTouchMove = (e: TouchEvent): void => {
+    if (e.touches.length === 2) {
+      e.preventDefault();
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      if (this.lastPinchDist !== null) {
+        const delta = this.lastPinchDist - dist;
+        // Pinch out (dist grows) -> negative wheelDelta -> zoom in
+        this.wheelDelta += clamp(delta * 0.045, -3.5, 3.5);
+      }
+      this.lastPinchDist = dist;
+      this.isPinching = true;
+    }
+  };
+
+  private readonly handleTouchEnd = (e: TouchEvent): void => {
+    if (e.touches.length < 2) {
+      this.lastPinchDist = null;
+      this.isPinching = false;
+    }
   };
 
   private readonly handleGlobalPointerDetect = (e: PointerEvent): void => {
@@ -242,6 +307,7 @@ export class InputMap {
   private readonly handlePointerDown = (e: PointerEvent): void => {
     if (e.pointerType === 'touch') {
       this.noteDeviceActivity('touch');
+      if (this.isPinching) return;
     } else if (e.pointerType === 'mouse') {
       this.noteDeviceActivity('keyboard');
     }
@@ -254,7 +320,7 @@ export class InputMap {
   };
 
   private readonly handlePointerMove = (e: PointerEvent): void => {
-    if (!this.pointerDown) return;
+    if (!this.pointerDown || this.isPinching) return;
     const dx = e.clientX - this.lastPointerX;
     const dy = e.clientY - this.lastPointerY;
     this.lastPointerX = e.clientX;
@@ -302,6 +368,9 @@ export class InputMap {
     this.touchAttack = false;
     this.dragging = false;
     this.pointerDown = false;
+    this.lastPinchDist = null;
+    this.isPinching = false;
+    this.aimActiveSlot = null;
     this.prevButtons = [];
     this.pressedButtons = [];
   }
@@ -402,6 +471,10 @@ export class InputMap {
     targetEl.addEventListener('pointermove', this.handlePointerMove);
     targetEl.addEventListener('pointerup', this.handlePointerUp);
     targetEl.addEventListener('pointercancel', this.handlePointerUp);
+    targetEl.addEventListener('touchstart', this.handleTouchStart, { passive: true });
+    targetEl.addEventListener('touchmove', this.handleTouchMove, { passive: false });
+    targetEl.addEventListener('touchend', this.handleTouchEnd, { passive: true });
+    targetEl.addEventListener('touchcancel', this.handleTouchEnd, { passive: true });
     targetEl.addEventListener('wheel', this.handleWheel, { passive: false });
     targetEl.addEventListener('contextmenu', this.handleContextMenu);
   }
@@ -420,12 +493,30 @@ export class InputMap {
       this.attachedEl.removeEventListener('pointermove', this.handlePointerMove);
       this.attachedEl.removeEventListener('pointerup', this.handlePointerUp);
       this.attachedEl.removeEventListener('pointercancel', this.handlePointerUp);
+      this.attachedEl.removeEventListener('touchstart', this.handleTouchStart);
+      this.attachedEl.removeEventListener('touchmove', this.handleTouchMove);
+      this.attachedEl.removeEventListener('touchend', this.handleTouchEnd);
+      this.attachedEl.removeEventListener('touchcancel', this.handleTouchEnd);
       this.attachedEl.removeEventListener('wheel', this.handleWheel);
       this.attachedEl.removeEventListener('contextmenu', this.handleContextMenu);
       this.attachedEl = null;
     }
     this.keys.clear();
     this.resetTransientStates();
+  }
+
+  consumeWheelDelta(): number {
+    const out = this.wheelDelta;
+    this.wheelDelta = 0;
+    return out;
+  }
+
+  isAimingAbility(): boolean {
+    return this.aimActiveSlot !== null;
+  }
+
+  clearAbilityAim(): void {
+    this.aimActiveSlot = null;
   }
 
   /** Mobile virtual joystick setter (-1..1). */

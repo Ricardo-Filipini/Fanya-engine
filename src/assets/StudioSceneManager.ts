@@ -15,24 +15,34 @@ import { AnimationSystem } from './AnimationSystem';
 import { buildItemVisual, buildPlayerVisual, type BuiltAsset } from './ProceduralBuilder';
 
 /**
- * High-craft Studio 3D Turntable Showroom for inspecting, tweaking PBR materials,
- * testing animations, and capturing crisp thumbnails using the shared RendererBootstrap.
+ * High-craft Studio 3D Turntable Showroom & Playable Test Arena for inspecting,
+ * tweaking PBR materials (with GLB texture preservation), raycast part picking,
+ * T-pose overrides, animations, and crisp thumbnail capture via shared RendererBootstrap.
  */
 export class StudioSceneManager {
   readonly scene = new THREE.Scene();
-  readonly camera = new THREE.PerspectiveCamera(36, 16 / 9, 0.1, 120);
+  readonly camera = new THREE.PerspectiveCamera(36, 16 / 9, 0.1, 160);
 
   private turntable = new THREE.Group();
+  private arenaGroup = new THREE.Group();
+  private previewAnchor = new THREE.Group();
   private pedestalRingMat: THREE.MeshStandardMaterial;
   private animSystem = new AnimationSystem();
+  private raycaster = new THREE.Raycaster();
+  private ndc = new THREE.Vector2();
+
   private currentAsset: BuiltAsset | null = null;
   private currentKind: 'player' | 'item' = 'player';
   private currentState: AnimationState = 'idle';
+  private viewMode: 'inspect' | 'arena' = 'inspect';
+  private tPoseOverride = false;
+  private elapsedTime = 0;
 
   private yaw = 0.55;
   private pitch = 0.34;
   private distance = 4.6;
   private targetY = 1.05;
+  private targetPos = new THREE.Vector3(0, 1.05, 0);
   private autoRotateSpeed = 0.32;
   private currentAura: THREE.Object3D | null = null;
 
@@ -41,7 +51,7 @@ export class StudioSceneManager {
     this.scene.background = new THREE.Color('#09111f');
 
     // Gradient studio backdrop dome (uniform-only ShaderMaterial)
-    const bgGeo = new THREE.SphereGeometry(48, 32, 20);
+    const bgGeo = new THREE.SphereGeometry(72, 32, 20);
     const bgMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
@@ -75,12 +85,12 @@ export class StudioSceneManager {
 
     // Crisp 3-point studio lighting: warm key (shadow), cool cyan rim, soft fill
     const keyLight = new THREE.DirectionalLight('#ffe8c4', 2.8);
-    keyLight.position.set(5.5, 8.5, 6.0);
+    keyLight.position.set(8.5, 13.5, 9.0);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(1024, 1024);
     keyLight.shadow.camera.near = 1;
-    keyLight.shadow.camera.far = 26;
-    const d = 6;
+    keyLight.shadow.camera.far = 48;
+    const d = 22;
     keyLight.shadow.camera.left = -d;
     keyLight.shadow.camera.right = d;
     keyLight.shadow.camera.top = d;
@@ -88,7 +98,7 @@ export class StudioSceneManager {
     keyLight.shadow.bias = -0.0005;
 
     const rimLight = new THREE.DirectionalLight('#38bdf8', 1.65);
-    rimLight.position.set(-5.5, 4.2, -5.8);
+    rimLight.position.set(-7.5, 5.2, -8.8);
 
     const fillLight = new THREE.HemisphereLight('#8cb8e8', '#172033', 0.9);
     this.scene.add(keyLight, rimLight, fillLight);
@@ -134,7 +144,66 @@ export class StudioSceneManager {
     innerRing.position.y = 0.045;
 
     this.turntable.add(base, disc, glowRing, innerRing);
+    this.turntable.add(this.previewAnchor);
     this.scene.add(this.turntable);
+
+    // Build 44x44m playable test arena with concentric range rings (hidden in inspect mode)
+    this.arenaGroup.name = 'StudioTestArena';
+    const floorMat = new THREE.MeshStandardMaterial({
+      color: '#0e1726',
+      map: metalTex.map,
+      roughness: 0.72,
+      metalness: 0.25,
+    });
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(44, 44), floorMat);
+    floor.rotation.x = -Math.PI * 0.5;
+    floor.receiveShadow = true;
+    this.arenaGroup.add(floor);
+
+    const grid = new THREE.GridHelper(44, 22, '#1d4ed8', '#1e293b');
+    grid.position.y = 0.01;
+    this.arenaGroup.add(grid);
+
+    const ringMatCyan = new THREE.MeshBasicMaterial({
+      color: '#06b6d4',
+      transparent: true,
+      opacity: 0.5,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const ringMatAmber = new THREE.MeshBasicMaterial({
+      color: '#f59e0b',
+      transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    for (const r of [5, 10, 15, 20]) {
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(r, r === 20 ? 0.09 : 0.045, 8, 64),
+        r === 10 || r === 20 ? ringMatCyan : ringMatAmber,
+      );
+      ring.rotation.x = Math.PI * 0.5;
+      ring.position.y = 0.02;
+      this.arenaGroup.add(ring);
+    }
+
+    // Perimeter low curb
+    const curbMat = new THREE.MeshStandardMaterial({ color: '#1e293b', metalness: 0.6, roughness: 0.4 });
+    const curbGeoH = new THREE.BoxGeometry(44.4, 0.45, 0.4);
+    const curbGeoV = new THREE.BoxGeometry(0.4, 0.45, 44.4);
+    const nCurb = new THREE.Mesh(curbGeoH, curbMat);
+    nCurb.position.set(0, 0.22, -22);
+    const sCurb = new THREE.Mesh(curbGeoH, curbMat);
+    sCurb.position.set(0, 0.22, 22);
+    const eCurb = new THREE.Mesh(curbGeoV, curbMat);
+    eCurb.position.set(22, 0.22, 0);
+    const wCurb = new THREE.Mesh(curbGeoV, curbMat);
+    wCurb.position.set(-22, 0.22, 0);
+    this.arenaGroup.add(nCurb, sCurb, eCurb, wCurb);
+
+    this.arenaGroup.visible = false;
+    this.scene.add(this.arenaGroup);
 
     this.updateCameraTransform();
   }
@@ -147,10 +216,84 @@ export class StudioSceneManager {
     return this.camera;
   }
 
+  getArenaBounds(): number {
+    return 21;
+  }
+
+  getArenaGroup(): THREE.Group {
+    return this.arenaGroup;
+  }
+
+  setViewMode(mode: 'inspect' | 'arena'): void {
+    if (this.viewMode === mode) return;
+    this.viewMode = mode;
+
+    if (mode === 'arena') {
+      this.turntable.visible = false;
+      this.arenaGroup.visible = true;
+      this.scene.add(this.previewAnchor);
+      this.previewAnchor.position.set(0, 0, 0);
+      this.previewAnchor.rotation.set(0, 0, 0);
+      this.targetPos.set(0, 1.1, 0);
+      this.distance = Math.max(8.5, this.distance);
+      this.pitch = Math.max(0.32, this.pitch);
+    } else {
+      this.arenaGroup.visible = false;
+      this.turntable.visible = true;
+      this.turntable.add(this.previewAnchor);
+      this.previewAnchor.position.set(0, 0, 0);
+      this.previewAnchor.rotation.set(0, 0, 0);
+      this.targetPos.set(0, this.targetY, 0);
+    }
+    this.updateCameraTransform();
+  }
+
+  setTPoseOverride(enabled: boolean): void {
+    this.tPoseOverride = enabled;
+  }
+
+  setPreviewTransform(pos: THREE.Vector3, rotY: number, animState: AnimationState): void {
+    this.previewAnchor.position.copy(pos);
+    this.previewAnchor.rotation.y = rotY;
+    this.currentState = animState;
+    if (this.viewMode === 'arena') {
+      this.targetPos.set(pos.x, pos.y + Math.max(0.85, this.targetY * 0.85), pos.z);
+      this.updateCameraTransform();
+    }
+  }
+
+  pickPartAtNdc(ndcX: number, ndcY: number): string | null {
+    if (!this.currentAsset) return null;
+    this.ndc.set(ndcX, ndcY);
+    this.raycaster.setFromCamera(this.ndc, this.camera);
+    const hits = this.raycaster.intersectObject(this.currentAsset.root, true);
+    if (hits.length === 0) return null;
+
+    let obj: THREE.Object3D | null = hits[0].object;
+    while (obj) {
+      const tagged = obj.userData?.partName as string | undefined;
+      if (tagged) {
+        if (tagged === 'accessory') return 'head';
+        return tagged;
+      }
+      const lower = obj.name.toLowerCase();
+      if (/ear/.test(lower)) return 'ears';
+      if (/head|skull|helm|visor|crown|hat/.test(lower)) return 'head';
+      if (/weapon|sword|axe|bow|gun|staff|shield|equipped_/.test(lower)) return 'weapon';
+      if (/arm|hand|shoulder|pauldron|wrist/.test(lower)) return 'arms';
+      if (/leg|thigh|calf|shin|foot|boot|knee|hip/.test(lower)) return 'legs';
+      if (/torso|chest|spine|pelvis|cape/.test(lower)) return 'torso';
+      if (obj === this.currentAsset.root) break;
+      obj = obj.parent;
+    }
+    return 'body';
+  }
+
   setPreviewBlueprint(
     bp: BlueprintEnvelope,
     registry: BlueprintRegistry,
     customGlbRoot?: THREE.Object3D,
+    customGlbAnimations?: THREE.AnimationClip[],
   ): void {
     this.clearCurrentAsset();
 
@@ -162,21 +305,23 @@ export class StudioSceneManager {
         const item = registry.getItem(itemId);
         if (item) equipped.push(item);
       }
-      this.currentAsset = buildPlayerVisual(playerBp, equipped, customGlbRoot);
+      this.currentAsset = buildPlayerVisual(playerBp, equipped, customGlbRoot, customGlbAnimations);
     } else if (bp.kind === 'item') {
       this.currentKind = 'item';
       const itemBp = registry.getItem(bp.id) ?? (bp.payload as unknown as ItemBlueprint);
-      this.currentAsset = buildItemVisual(itemBp, customGlbRoot);
+      this.currentAsset = buildItemVisual(itemBp, customGlbRoot, customGlbAnimations);
     } else {
       return;
     }
 
-    this.currentAsset.root.position.y += 0.04;
-    this.turntable.add(this.currentAsset.root);
+    if (this.viewMode === 'inspect') {
+      this.currentAsset.root.position.y += 0.04;
+    }
+    this.previewAnchor.add(this.currentAsset.root);
     this.currentAura = this.currentAsset.auraMesh ?? null;
 
     // Auto-frame orbit distance from bounding sphere
-    this.turntable.updateMatrixWorld(true);
+    this.previewAnchor.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(this.currentAsset.root);
     const size = new THREE.Vector3();
     const center = new THREE.Vector3();
@@ -184,18 +329,29 @@ export class StudioSceneManager {
     box.getCenter(center);
 
     const maxDim = Math.max(1.2, size.x, size.y, size.z);
-    this.targetY = Math.max(0.55, center.y);
+    this.targetY = Math.max(0.55, center.y - this.previewAnchor.position.y);
+    this.targetPos.set(
+      this.previewAnchor.position.x,
+      this.previewAnchor.position.y + this.targetY,
+      this.previewAnchor.position.z,
+    );
     this.distance = Math.max(2.6, Math.min(18, maxDim * 1.95));
     this.updateCameraTransform();
+  }
+
+  updatePreviewMaterial(patch: Partial<PbrMaterialSpec>, forceTintGlb = false): void {
+    if (!this.currentAsset) return;
+    this.currentAsset.updateMaterial(patch, { forceTintGlb });
   }
 
   updateMaterialOverride(
     patch: Partial<PbrMaterialSpec>,
     scale?: number,
     auraElement?: ElementType | null,
+    forceTintGlb = false,
   ): void {
     if (!this.currentAsset) return;
-    this.currentAsset.updateMaterial(patch);
+    this.currentAsset.updateMaterial(patch, { forceTintGlb });
 
     if (scale !== undefined && Number.isFinite(scale)) {
       const minScale = this.currentKind === 'player' ? 0.4 : 0.1;
@@ -250,7 +406,7 @@ export class StudioSceneManager {
   }
 
   zoom(delta: number): void {
-    this.distance = Math.max(1.8, Math.min(24, this.distance + delta * 0.004));
+    this.distance = Math.max(1.8, Math.min(34, this.distance + delta * 0.004));
     this.updateCameraTransform();
   }
 
@@ -260,28 +416,41 @@ export class StudioSceneManager {
   }
 
   private updateCameraTransform(): void {
-    const x = Math.sin(this.yaw) * Math.cos(this.pitch) * this.distance;
-    const y = this.targetY + Math.sin(this.pitch) * this.distance;
-    const z = Math.cos(this.yaw) * Math.cos(this.pitch) * this.distance;
+    const x = this.targetPos.x + Math.sin(this.yaw) * Math.cos(this.pitch) * this.distance;
+    const y = this.targetPos.y + Math.sin(this.pitch) * this.distance;
+    const z = this.targetPos.z + Math.cos(this.yaw) * Math.cos(this.pitch) * this.distance;
     this.camera.position.set(x, y, z);
-    this.camera.lookAt(0, this.targetY, 0);
+    this.camera.lookAt(this.targetPos);
   }
 
-  update(dt: number, time: number): void {
+  update(dt: number, time?: number): void {
     const step = Math.min(0.05, Math.max(0, dt));
-    this.turntable.rotation.y += this.autoRotateSpeed * step;
-    this.pedestalRingMat.emissiveIntensity = 0.85 + Math.sin(time * 2.5) * 0.18;
+    this.elapsedTime = time !== undefined ? time : this.elapsedTime + step;
+
+    if (this.viewMode === 'inspect') {
+      this.turntable.rotation.y += this.autoRotateSpeed * step;
+    }
+    this.pedestalRingMat.emissiveIntensity = 0.85 + Math.sin(this.elapsedTime * 2.5) * 0.18;
 
     if (this.currentAsset) {
+      const effectiveState: AnimationState = this.tPoseOverride ? 'tpose' : this.currentState;
       const speed =
-        this.currentState === 'run' || this.currentState === 'gallop'
+        effectiveState === 'run' || effectiveState === 'gallop' || effectiveState === 'dodge_dash'
           ? 14
-          : this.currentState === 'walk'
+          : effectiveState === 'walk'
             ? 6
-            : this.currentState === 'fly'
+            : effectiveState === 'fly'
               ? 18
               : 0;
-      this.animSystem.updateAssetAnimation(this.currentAsset, this.currentState, speed, step, time, 0, 0);
+      this.animSystem.updateAssetAnimation(
+        this.currentAsset,
+        effectiveState,
+        speed,
+        step,
+        this.elapsedTime,
+        0,
+        0,
+      );
     }
   }
 
@@ -291,7 +460,7 @@ export class StudioSceneManager {
 
   private clearCurrentAsset(): void {
     if (!this.currentAsset) return;
-    this.turntable.remove(this.currentAsset.root);
+    this.previewAnchor.remove(this.currentAsset.root);
     this.currentAsset.dispose();
     this.currentAsset = null;
     this.currentAura = null;

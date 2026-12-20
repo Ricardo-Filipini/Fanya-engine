@@ -2,6 +2,58 @@ import type { z } from 'zod';
 
 export type OpenRouterRole = 'orchestrator' | 'fast' | 'vision' | 'validator';
 
+export interface OpenRouterModelPreset {
+  id: string;
+  label: string;
+  provider: string;
+  free: boolean;
+  recommendedRoles: OpenRouterRole[];
+  note: string;
+}
+
+export const OPENROUTER_MODEL_PRESETS: readonly OpenRouterModelPreset[] = [
+  {
+    id: 'google/gemini-2.5-flash',
+    label: 'Gemini 2.5 Flash',
+    provider: 'Google',
+    free: false,
+    recommendedRoles: ['fast', 'vision', 'validator', 'orchestrator'],
+    note: 'Baixa latência, visão multimodal e ótimo JSON estruturado.',
+  },
+  {
+    id: 'meta-llama/llama-3.3-70b-instruct:free',
+    label: 'Llama 3.3 70B Instruct (:free)',
+    provider: 'Meta',
+    free: true,
+    recommendedRoles: ['orchestrator', 'fast'],
+    note: 'Tier gratuito OpenRouter — bom raciocínio geral.',
+  },
+  {
+    id: 'deepseek/deepseek-chat-v3-0324:free',
+    label: 'DeepSeek V3 0324 (:free)',
+    provider: 'DeepSeek',
+    free: true,
+    recommendedRoles: ['orchestrator', 'fast', 'validator'],
+    note: 'Tier gratuito OpenRouter — ótimo para schemas e regras.',
+  },
+  {
+    id: 'qwen/qwen-2.5-coder-32b-instruct:free',
+    label: 'Qwen 2.5 Coder 32B (:free)',
+    provider: 'Qwen',
+    free: true,
+    recommendedRoles: ['fast', 'validator'],
+    note: 'Tier gratuito OpenRouter — excelente precisão JSON/código.',
+  },
+  {
+    id: 'openai/gpt-4o-mini',
+    label: 'GPT-4o Mini',
+    provider: 'OpenAI',
+    free: false,
+    recommendedRoles: ['validator', 'fast', 'vision'],
+    note: 'Econômico e confiável para auditoria independente.',
+  },
+];
+
 export interface OpenRouterConfig {
   apiKey: string;
   edgeFunctionUrl?: string;
@@ -30,6 +82,9 @@ const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 64;
 const REQUEST_TIMEOUT_MS = 28_000;
+const GUEST_STORAGE_KEY = 'fanya-guest-session-id';
+
+let memoryGuestId: string | null = null;
 
 function readEnvVar(name: string): string {
   try {
@@ -38,6 +93,36 @@ function readEnvVar(name: string): string {
   } catch {
     return '';
   }
+}
+
+function deriveDefaultEdgeUrl(): string | undefined {
+  const explicit = readEnvVar('VITE_OPENROUTER_EDGE_FUNCTION_URL');
+  if (explicit) return explicit;
+  const supaUrl = readEnvVar('VITE_SUPABASE_URL');
+  if (!supaUrl) return undefined;
+  return `${supaUrl.replace(/\/+$/, '')}/functions/v1/openrouter-orchestrator`;
+}
+
+/** Returns a stable guest session ID persisted in sessionStorage for Edge Function rate-limiting. */
+export function getOrCreateGuestSessionId(): string {
+  if (memoryGuestId) return memoryGuestId;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const existing = sessionStorage.getItem(GUEST_STORAGE_KEY);
+      if (existing && /^[a-zA-Z0-9_-]{8,80}$/.test(existing)) {
+        memoryGuestId = existing;
+        return existing;
+      }
+      const generated = `gst_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      sessionStorage.setItem(GUEST_STORAGE_KEY, generated);
+      memoryGuestId = generated;
+      return generated;
+    }
+  } catch {
+    // Private browsing or non-DOM runtime fallback
+  }
+  memoryGuestId = `gst_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  return memoryGuestId;
 }
 
 /** Ensures Edge Function proxy URLs strictly use HTTPS or loopback HTTP for local development. */
@@ -136,13 +221,13 @@ export class OpenRouterClient {
   private lastError: string | null = null;
 
   constructor(initial?: Partial<OpenRouterConfig>) {
-    const edgeUrl = readEnvVar('VITE_OPENROUTER_EDGE_FUNCTION_URL');
+    const edgeUrl = deriveDefaultEdgeUrl();
     const pubKey = readEnvVar('VITE_SUPABASE_PUBLISHABLE_KEY');
     this.config = {
       apiKey: readEnvVar('VITE_OPENROUTER_API_KEY'),
       edgeFunctionUrl: edgeUrl || undefined,
       supabasePublishableKey: pubKey || undefined,
-      orchestratorModel: readEnvVar('VITE_OPENROUTER_ORCHESTRATOR_MODEL') || 'anthropic/claude-sonnet-4.5',
+      orchestratorModel: readEnvVar('VITE_OPENROUTER_ORCHESTRATOR_MODEL') || 'google/gemini-2.5-flash',
       fastModel: readEnvVar('VITE_OPENROUTER_FAST_MODEL') || 'google/gemini-2.5-flash',
       visionModel: readEnvVar('VITE_OPENROUTER_VISION_MODEL') || 'google/gemini-2.5-flash',
       validatorModel: readEnvVar('VITE_OPENROUTER_VALIDATOR_MODEL') || 'openai/gpt-4o-mini',
@@ -301,20 +386,18 @@ export class OpenRouterClient {
     }
 
     const token = options?.authToken ?? (await this.config.getAuthToken?.());
-    if (!token) {
-      throw new Error(
-        'Autenticação necessária para usar o proxy OpenRouter (faça login com Google ou configure uma chave BYOK).',
-      );
-    }
-
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
       };
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      } else {
+        headers['x-fanya-guest'] = getOrCreateGuestSessionId();
+      }
       if (this.config.supabasePublishableKey) {
         headers.apikey = this.config.supabasePublishableKey;
       }
@@ -381,7 +464,7 @@ export class OpenRouterClient {
         ],
       };
 
-      if (!model.startsWith('anthropic/')) {
+      if (!model.startsWith('anthropic/') && !model.endsWith(':free')) {
         bodyPayload.response_format = { type: 'json_object' };
       }
 

@@ -37,6 +37,14 @@ export interface RuleEngineCallbacks {
   onSpawnBlueprint?: (blueprintId: string, x: number, y: number, z: number) => string | null;
   onVfxBurst?: (kind: 'slash' | 'blast' | 'reaction' | 'heal' | 'pickup' | 'craft', element: ElementType, x: number, y: number, z: number, radius?: number) => void;
   onSound?: (kind: 'attack' | 'hit' | 'reaction' | 'heal' | 'craft' | 'pickup' | 'dash' | 'projectile' | 'kill') => void;
+  onMeteorStrike?: (x: number, y: number, z: number, radius: number, element: ElementType, count: number) => void;
+  onLaserBeam?: (ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, length: number, width: number, element: ElementType) => void;
+  onDashAfterimage?: (x: number, y: number, z: number, element: ElementType) => void;
+}
+
+export interface AbilityAimOptions {
+  aimPoint?: { x: number; y: number; z: number };
+  aimDir?: { x: number; y?: number; z: number };
 }
 
 export function isHostileFaction(a: Faction, b: Faction): boolean {
@@ -122,6 +130,10 @@ export class RuleEngine {
     string,
     Array<{ stat: 'attack' | 'defense' | 'speed' | 'maxHp'; appliedDelta: number; remainingSec: number }>
   >();
+  private invulnTimers = new Map<string, number>();
+  private activeAimPoint: { x: number; y: number; z: number } | null = null;
+  private activeMeteorFired = false;
+  private activeBeamFired = false;
 
   constructor(
     ecs: EcsWorld,
@@ -239,6 +251,12 @@ export class RuleEngine {
       if (e.controller && e.controller.attackCooldown > 0) {
         e.controller.attackCooldown = Math.max(0, e.controller.attackCooldown - clampedDt);
       }
+      const invuln = this.invulnTimers.get(e.id);
+      if (invuln !== undefined) {
+        const nextInv = invuln - clampedDt;
+        if (nextInv <= 0) this.invulnTimers.delete(e.id);
+        else this.invulnTimers.set(e.id, nextInv);
+      }
       const buffs = this.timedBuffs.get(e.id);
       if (buffs && buffs.length > 0 && e.stats) {
         for (let i = buffs.length - 1; i >= 0; i--) {
@@ -289,6 +307,17 @@ export class RuleEngine {
 
   clearBuffs(): void {
     this.timedBuffs.clear();
+    this.invulnTimers.clear();
+  }
+
+  isInvulnerable(entityId: string): boolean {
+    return (this.invulnTimers.get(entityId) ?? 0) > 0;
+  }
+
+  grantInvulnerability(entityId: string, durationSec: number): void {
+    if (durationSec <= 0) return;
+    const prev = this.invulnTimers.get(entityId) ?? 0;
+    this.invulnTimers.set(entityId, Math.max(prev, durationSec));
   }
 
   applyBuffStat(
@@ -357,6 +386,7 @@ export class RuleEngine {
     scenario: ScenarioBlueprint,
     explicitTarget?: EntityRecord | null,
     aimDir?: { x: number; y: number; z: number },
+    aimOptions?: AbilityAimOptions,
   ): boolean {
     if (!caster.stats || !caster.stats.alive) return false;
     const ability = this.registry.getAbility(abilityId);
@@ -396,17 +426,40 @@ export class RuleEngine {
       inv.cooldowns[ability.id] = ability.cooldown;
     }
 
-    caster.animState = 'primary_attack';
-    caster.animTimer = 0.42;
-
     const mods = this.getEquippedModifiers(caster);
     const effectiveElement: ElementType =
       ability.element === 'physical' && mods.elementOverride ? mods.elementOverride : ability.element;
 
-    // Direction vector
-    let dirX = aimDir?.x ?? Math.sin(caster.transform.rotY);
-    let dirY = aimDir?.y ?? 0;
-    let dirZ = aimDir?.z ?? Math.cos(caster.transform.rotY);
+    const isHeavyImpact =
+      mods.isHeavyImpact ||
+      ability.id === 'ab_hero_dash' ||
+      ability.id === 'ab_orc_smash' ||
+      ability.aimShape === 'dash_arrow';
+
+    // Select expressive V2 animation state
+    const hasProj = ability.actions.some((a) => a.type === 'spawn_projectile');
+    if (ability.aimShape === 'dash_arrow' || ability.isGapCloser) {
+      caster.animState = 'dodge_dash';
+      caster.animTimer = 0.36;
+    } else if (ability.aimShape === 'circle_ground' || ability.aimShape === 'line_beam') {
+      caster.animState = 'cast_spell';
+      caster.animTimer = 0.48;
+    } else if (hasProj) {
+      caster.animState = 'ranged_shoot';
+      caster.animTimer = 0.38;
+    } else if (isHeavyImpact) {
+      caster.animState = 'heavy_attack';
+      caster.animTimer = 0.5;
+    } else {
+      caster.animState = 'primary_attack';
+      caster.animTimer = 0.42;
+    }
+
+    // Direction vector (prefer aimOptions.aimDir, then aimDir param, then facing yaw)
+    const rawDir = aimOptions?.aimDir ?? aimDir;
+    let dirX = rawDir?.x ?? Math.sin(caster.transform.rotY);
+    let dirY = rawDir?.y ?? 0;
+    let dirZ = rawDir?.z ?? Math.cos(caster.transform.rotY);
     const dirLen = Math.hypot(dirX, dirY, dirZ) || 1;
     dirX /= dirLen;
     dirY /= dirLen;
@@ -418,7 +471,7 @@ export class RuleEngine {
       target = this.findNearestHostile(caster, ability.range);
     }
 
-    if (target && !aimDir) {
+    if (target && !rawDir && ability.aimShape === 'instant') {
       const dx = target.transform.x - caster.transform.x;
       const dy = target.transform.y + target.height * 0.5 - (caster.transform.y + caster.height * 0.5);
       const dz = target.transform.z - caster.transform.z;
@@ -426,6 +479,34 @@ export class RuleEngine {
       dirX = dx / len;
       dirY = dy / len;
       dirZ = dz / len;
+    }
+
+    // Clamp aimPoint within ability.range for circle_ground targeting
+    let resolvedAimPoint: { x: number; y: number; z: number } | null = null;
+    if (ability.aimShape === 'circle_ground') {
+      if (aimOptions?.aimPoint) {
+        const dx = aimOptions.aimPoint.x - caster.transform.x;
+        const dz = aimOptions.aimPoint.z - caster.transform.z;
+        const d = Math.hypot(dx, dz);
+        if (d > ability.range && d > 0.001) {
+          resolvedAimPoint = {
+            x: caster.transform.x + (dx / d) * ability.range,
+            y: aimOptions.aimPoint.y,
+            z: caster.transform.z + (dz / d) * ability.range,
+          };
+        } else {
+          resolvedAimPoint = { ...aimOptions.aimPoint };
+        }
+      } else if (target) {
+        resolvedAimPoint = { x: target.transform.x, y: target.transform.y, z: target.transform.z };
+      } else {
+        const dist = Math.min(ability.range * 0.75, 16);
+        resolvedAimPoint = {
+          x: caster.transform.x + dirX * dist,
+          y: caster.transform.y,
+          z: caster.transform.z + dirZ * dist,
+        };
+      }
     }
 
     const formulaVars: Record<string, number> = {
@@ -445,7 +526,6 @@ export class RuleEngine {
       0,
       Math.min(2000, evaluateExpression(ability.formula, formulaVars, caster.stats.attack)),
     );
-    const isHeavyImpact = mods.isHeavyImpact || ability.id === 'ab_hero_dash' || ability.id === 'ab_orc_smash';
 
     const ctx = {
       caster,
@@ -458,16 +538,40 @@ export class RuleEngine {
       isHeavyImpact,
     };
 
+    const prevAimPoint = this.activeAimPoint;
+    this.activeAimPoint = resolvedAimPoint;
+    this.activeMeteorFired = false;
+    this.activeBeamFired = false;
+
     let executedAny = false;
-    for (const action of ability.actions) {
-      const ok = this.actionRegistry.execute(
-        {
-          ...action,
-          element: action.element ?? effectiveElement,
-        },
-        ctx,
-      );
-      if (ok) executedAny = true;
+    try {
+      for (const action of ability.actions) {
+        const ok = this.actionRegistry.execute(
+          {
+            ...action,
+            element: action.element ?? effectiveElement,
+          },
+          ctx,
+        );
+        if (ok) executedAny = true;
+      }
+
+      // If dash_arrow / isGapCloser had no explicit dash_impulse action, apply gap closer cleanly
+      if (
+        (ability.aimShape === 'dash_arrow' || ability.isGapCloser) &&
+        !ability.actions.some((a) => a.type === 'dash_impulse')
+      ) {
+        const actor = caster.mount?.ridingId ? this.ecs.getEntity(caster.mount.ridingId) ?? caster : caster;
+        const dashSpeed = Math.max(24, Math.min(48, ability.range * 3.1));
+        this.callbacks.onDashAfterimage?.(actor.transform.x, actor.transform.y + 0.6, actor.transform.z, effectiveElement);
+        actor.velocity.vx = dirX * dashSpeed;
+        actor.velocity.vz = dirZ * dashSpeed;
+        this.grantInvulnerability(caster.id, 0.35);
+        this.callbacks.onSound?.('dash');
+        executedAny = true;
+      }
+    } finally {
+      this.activeAimPoint = prevAimPoint;
     }
 
     if (executedAny) {
@@ -550,6 +654,7 @@ export class RuleEngine {
     sourceIdOverride?: string,
   ): number {
     if (!target.stats || !target.stats.alive) return 0;
+    if (this.isInvulnerable(target.id)) return 0;
 
     const targetMods = this.getEquippedModifiers(target);
     const totalDefense = target.stats.defense + targetMods.defenseBonus;
@@ -682,8 +787,9 @@ export class RuleEngine {
     entity.animState = 'death';
     entity.animTimer = 2.0;
 
-    // Clear expired/active timed buffs on death
+    // Clear expired/active timed buffs and i-frames on death
     this.timedBuffs.delete(entity.id);
+    this.invulnTimers.delete(entity.id);
 
     // Dismount any rider cleanly if a mount dies
     if (entity.mount?.riderId) {
@@ -940,8 +1046,116 @@ export class RuleEngine {
       const scenario = this.getCurrentScenarioStub();
       const amount = Math.max(action.amount ?? 0, ctx.computedAmount);
       const element = action.element ?? ctx.ability?.element ?? 'physical';
+      const aimShape = ctx.ability?.aimShape ?? 'instant';
       const range = action.radius ?? ctx.ability?.range ?? 4.8;
       let hitAny = false;
+
+      if (aimShape === 'line_beam') {
+        const beamLen = ctx.ability?.range ?? Math.max(range, 16);
+        const beamWidth = ctx.ability?.beamWidth ?? 2.2;
+        const halfW = beamWidth * 0.6;
+        const hLen = Math.hypot(ctx.dirX, ctx.dirZ) || 1;
+        const ndx = ctx.dirX / hLen;
+        const ndz = ctx.dirZ / hLen;
+        const ox = ctx.caster.transform.x;
+        const oy = ctx.caster.transform.y + ctx.caster.height * 0.55;
+        const oz = ctx.caster.transform.z;
+
+        if (!this.activeBeamFired) {
+          this.activeBeamFired = true;
+          this.callbacks.onLaserBeam?.(ox, oy, oz, ndx, 0, ndz, beamLen, beamWidth, element);
+        }
+
+        const midX = ox + ndx * (beamLen * 0.5);
+        const midZ = oz + ndz * (beamLen * 0.5);
+        const ids = this.physics.queryNearby(midX, midZ, beamLen * 0.55 + beamWidth + 2);
+        for (const id of ids) {
+          if (id === ctx.caster.id) continue;
+          const e = this.ecs.getEntity(id);
+          if (!e || !e.stats?.alive) continue;
+          if (!this.ecs.worldLore.physics.friendlyFire && !isHostileFaction(ctx.caster.faction, e.faction)) continue;
+          const rx = e.transform.x - ox;
+          const rz = e.transform.z - oz;
+          const proj = rx * ndx + rz * ndz;
+          if (proj < -e.radius || proj > beamLen + e.radius) continue;
+          const perp = Math.abs(rx * -ndz + rz * ndx);
+          if (perp <= halfW + e.radius) {
+            this.applyDamageAndElement(ctx.caster, e, amount, element, scenario, ctx.isHeavyImpact);
+            hitAny = true;
+          }
+        }
+        this.callbacks.onSound?.('attack');
+        return hitAny || true;
+      }
+
+      if (aimShape === 'cone') {
+        const halfRad = ((ctx.ability?.coneAngleDeg ?? 70) * 0.5 * Math.PI) / 180;
+        const minDot = Math.cos(halfRad);
+        const hLen = Math.hypot(ctx.dirX, ctx.dirZ) || 1;
+        const ndx = ctx.dirX / hLen;
+        const ndz = ctx.dirZ / hLen;
+        const ids = this.physics.queryNearby(ctx.caster.transform.x, ctx.caster.transform.z, range + 2.5);
+        for (const id of ids) {
+          if (id === ctx.caster.id) continue;
+          const e = this.ecs.getEntity(id);
+          if (!e || !e.stats?.alive) continue;
+          if (!this.ecs.worldLore.physics.friendlyFire && !isHostileFaction(ctx.caster.faction, e.faction)) continue;
+          const rx = e.transform.x - ctx.caster.transform.x;
+          const rz = e.transform.z - ctx.caster.transform.z;
+          const d = Math.hypot(rx, rz);
+          if (d > range + e.radius) continue;
+          const dot = d > 0.05 ? (rx * ndx + rz * ndz) / d : 1;
+          if (dot >= minDot || d < e.radius + 1.2) {
+            this.applyDamageAndElement(ctx.caster, e, amount, element, scenario, ctx.isHeavyImpact);
+            hitAny = true;
+          }
+        }
+        this.callbacks.onVfxBurst?.(
+          'slash',
+          element,
+          ctx.caster.transform.x + ndx * Math.min(3.0, range * 0.5),
+          ctx.caster.transform.y + ctx.caster.height * 0.55,
+          ctx.caster.transform.z + ndz * Math.min(3.0, range * 0.5),
+          range * 0.65,
+        );
+        this.callbacks.onSound?.('attack');
+        return hitAny || true;
+      }
+
+      if (aimShape === 'circle_ground' || aimShape === 'circle_self') {
+        const cx = aimShape === 'circle_ground' && this.activeAimPoint ? this.activeAimPoint.x : ctx.caster.transform.x;
+        const cy = aimShape === 'circle_ground' && this.activeAimPoint ? this.activeAimPoint.y : ctx.caster.transform.y + 0.5;
+        const cz = aimShape === 'circle_ground' && this.activeAimPoint ? this.activeAimPoint.z : ctx.caster.transform.z;
+        const radius = ctx.ability?.aoeRadius ?? action.radius ?? 6.0;
+        const meteorCount = aimShape === 'circle_ground' ? Math.max(0, Math.min(8, Math.round(ctx.ability?.meteorCount ?? 0))) : 0;
+
+        if (meteorCount > 0 && !this.activeMeteorFired) {
+          this.activeMeteorFired = true;
+          this.callbacks.onMeteorStrike?.(cx, cy, cz, radius, element, meteorCount);
+        } else {
+          this.callbacks.onVfxBurst?.('blast', element, cx, cy, cz, radius);
+        }
+
+        const hits = meteorCount > 1 ? Math.min(4, meteorCount) : 1;
+        const perHit = meteorCount > 1 ? Math.round(amount * (1 + (meteorCount - 1) * 0.25) / hits) : amount;
+        const ids = this.physics.queryNearby(cx, cz, radius + 2.5);
+        for (const id of ids) {
+          if (id === ctx.caster.id) continue;
+          const e = this.ecs.getEntity(id);
+          if (!e || !e.stats?.alive) continue;
+          if (!this.ecs.worldLore.physics.friendlyFire && !isHostileFaction(ctx.caster.faction, e.faction)) continue;
+          const d = Math.hypot(e.transform.x - cx, e.transform.z - cz);
+          if (d <= radius + e.radius) {
+            for (let k = 0; k < hits; k++) {
+              if (!e.stats.alive) break;
+              this.applyDamageAndElement(ctx.caster, e, perHit, element, scenario, ctx.isHeavyImpact || meteorCount > 0);
+            }
+            hitAny = true;
+          }
+        }
+        this.callbacks.onSound?.('attack');
+        return hitAny || true;
+      }
 
       if (ctx.target && Math.hypot(ctx.target.transform.x - ctx.caster.transform.x, ctx.target.transform.z - ctx.caster.transform.z) <= range + ctx.target.radius + 1.5) {
         this.applyDamageAndElement(ctx.caster, ctx.target, amount, element, scenario, ctx.isHeavyImpact);
@@ -1003,8 +1217,12 @@ export class RuleEngine {
     });
 
     this.actionRegistry.register('spawn_projectile', (action, ctx) => {
-      const speed = action.speed ?? 38;
-      const radius = action.radius ?? 1.2;
+      const equippedRight = ctx.caster.inventory?.equipped.hand_right_socket;
+      const rightItem = equippedRight ? this.registry.getItem(equippedRight) : undefined;
+      const isRangedWeapon = rightItem?.weaponCategory === 'bow' || rightItem?.weaponCategory === 'gun';
+      const baseSpeed = action.speed ?? (isRangedWeapon ? 56 : 38);
+      const speed = isRangedWeapon ? Math.max(baseSpeed, baseSpeed * 1.35) : baseSpeed;
+      const radius = action.radius ?? (isRangedWeapon ? 0.85 : 1.2);
       const element = action.element ?? ctx.ability?.element ?? 'lightning';
       const damage = Math.max(action.amount ?? 0, ctx.computedAmount);
       const originX = ctx.caster.transform.x + ctx.dirX * (ctx.caster.radius + 1.1);
@@ -1025,7 +1243,7 @@ export class RuleEngine {
         damage,
         ttl: 3.2,
         maxTtl: 3.2,
-        gravityScale: element === 'fire' || action.speed === 44 ? 0.25 : 0,
+        gravityScale: !isRangedWeapon && (element === 'fire' || action.speed === 44) ? 0.25 : 0,
         isHeavyImpact: ctx.isHeavyImpact,
       });
       this.callbacks.onSound?.('projectile');
@@ -1034,28 +1252,82 @@ export class RuleEngine {
 
     this.actionRegistry.register('aoe_blast', (action, ctx) => {
       const scenario = this.getCurrentScenarioStub();
-      const radius = action.radius ?? 6.5;
+      const aimShape = ctx.ability?.aimShape ?? 'circle_self';
+      const useGround = aimShape === 'circle_ground' && this.activeAimPoint !== null;
+      const radius = action.radius ?? ctx.ability?.aoeRadius ?? 6.5;
       const element = action.element ?? ctx.ability?.element ?? 'physical';
       const amount = Math.max(action.amount ?? 0, ctx.computedAmount);
-      const cx = ctx.caster.transform.x;
-      const cy = ctx.caster.transform.y + ctx.caster.height * 0.45;
-      const cz = ctx.caster.transform.z;
+      const cx = useGround ? this.activeAimPoint!.x : ctx.caster.transform.x;
+      const cy = useGround ? this.activeAimPoint!.y + 0.35 : ctx.caster.transform.y + ctx.caster.height * 0.45;
+      const cz = useGround ? this.activeAimPoint!.z : ctx.caster.transform.z;
+      const meteorCount = useGround ? Math.max(0, Math.min(8, Math.round(ctx.ability?.meteorCount ?? 0))) : 0;
 
-      this.callbacks.onVfxBurst?.('blast', element, cx, cy, cz, radius);
+      if (meteorCount > 0 && !this.activeMeteorFired) {
+        this.activeMeteorFired = true;
+        this.callbacks.onMeteorStrike?.(cx, cy, cz, radius, element, meteorCount);
+      } else {
+        this.callbacks.onVfxBurst?.('blast', element, cx, cy, cz, radius);
+      }
       this.callbacks.onSound?.('attack');
 
+      // Handle line_beam if ability used aoe_blast instead of deal_damage
+      if (aimShape === 'line_beam') {
+        const beamLen = ctx.ability?.range ?? 18;
+        const beamWidth = ctx.ability?.beamWidth ?? 2.2;
+        const halfW = beamWidth * 0.6;
+        const hLen = Math.hypot(ctx.dirX, ctx.dirZ) || 1;
+        const ndx = ctx.dirX / hLen;
+        const ndz = ctx.dirZ / hLen;
+        if (!this.activeBeamFired) {
+          this.activeBeamFired = true;
+          this.callbacks.onLaserBeam?.(ctx.caster.transform.x, ctx.caster.transform.y + ctx.caster.height * 0.55, ctx.caster.transform.z, ndx, 0, ndz, beamLen, beamWidth, element);
+        }
+        const candidates = this.physics.queryNearby(ctx.caster.transform.x + ndx * beamLen * 0.5, ctx.caster.transform.z + ndz * beamLen * 0.5, beamLen * 0.55 + beamWidth + 2);
+        for (const id of candidates) {
+          if (id === ctx.caster.id) continue;
+          const target = this.ecs.getEntity(id);
+          if (!target || !target.stats?.alive) continue;
+          if (!this.ecs.worldLore.physics.friendlyFire && !isHostileFaction(ctx.caster.faction, target.faction)) continue;
+          const rx = target.transform.x - ctx.caster.transform.x;
+          const rz = target.transform.z - ctx.caster.transform.z;
+          const proj = rx * ndx + rz * ndz;
+          if (proj < -target.radius || proj > beamLen + target.radius) continue;
+          const perp = Math.abs(rx * -ndz + rz * ndx);
+          if (perp <= halfW + target.radius) {
+            this.applyDamageAndElement(ctx.caster, target, amount, element, scenario, ctx.isHeavyImpact || element === 'physical');
+          }
+        }
+        return true;
+      }
+
       const candidates = this.physics.queryNearby(cx, cz, radius + 2.0);
+      const minDot = aimShape === 'cone' ? Math.cos(((ctx.ability?.coneAngleDeg ?? 70) * 0.5 * Math.PI) / 180) : -2;
+      const hLen = Math.hypot(ctx.dirX, ctx.dirZ) || 1;
+      const ndx = ctx.dirX / hLen;
+      const ndz = ctx.dirZ / hLen;
+
       for (const id of candidates) {
         if (id === ctx.caster.id) continue;
         const target = this.ecs.getEntity(id);
         if (!target || !target.stats?.alive) continue;
         if (!this.ecs.worldLore.physics.friendlyFire && !isHostileFaction(ctx.caster.faction, target.faction)) continue;
-        const dist = Math.hypot(target.transform.x - cx, target.transform.z - cz);
+        const rx = target.transform.x - cx;
+        const rz = target.transform.z - cz;
+        const dist = Math.hypot(rx, rz);
         if (dist <= radius + target.radius) {
-          this.applyDamageAndElement(ctx.caster, target, amount, element, scenario, ctx.isHeavyImpact || element === 'physical');
+          if (aimShape === 'cone' && dist > 0.05) {
+            const dot = (rx * ndx + rz * ndz) / dist;
+            if (dot < minDot && dist > target.radius + 1.2) continue;
+          }
+          const impacts = meteorCount > 1 ? Math.min(4, meteorCount) : 1;
+          const dmgPer = meteorCount > 1 ? Math.round(amount * (1 + (meteorCount - 1) * 0.25) / impacts) : amount;
+          for (let k = 0; k < impacts; k++) {
+            if (!target.stats.alive) break;
+            this.applyDamageAndElement(ctx.caster, target, dmgPer, element, scenario, ctx.isHeavyImpact || element === 'physical' || meteorCount > 0);
+          }
           // Subtle knockback impulse
-          const nx = dist > 0.05 ? (target.transform.x - cx) / dist : ctx.dirX;
-          const nz = dist > 0.05 ? (target.transform.z - cz) / dist : ctx.dirZ;
+          const nx = dist > 0.05 ? rx / dist : ctx.dirX;
+          const nz = dist > 0.05 ? rz / dist : ctx.dirZ;
           target.velocity.vx += nx * 10;
           target.velocity.vz += nz * 10;
         }
@@ -1066,12 +1338,17 @@ export class RuleEngine {
     this.actionRegistry.register('dash_impulse', (action, ctx) => {
       const speed = action.speed ?? 28;
       const actor = ctx.caster.mount?.ridingId ? this.ecs.getEntity(ctx.caster.mount.ridingId) ?? ctx.caster : ctx.caster;
+      const el = ctx.ability?.element ?? 'physical';
+      this.callbacks.onDashAfterimage?.(actor.transform.x, actor.transform.y + 0.6, actor.transform.z, el);
       actor.velocity.vx = ctx.dirX * speed;
       actor.velocity.vz = ctx.dirZ * speed;
-      if (actor.canFly || actor.mount?.vehicleClass === 'spaceship') {
+      if (actor.canFly || actor.mount?.vehicleClass === 'spaceship' || actor.vehicleItem?.vehicleClass === 'plane') {
         actor.velocity.vy += ctx.dirY * speed * 0.4;
       }
-      this.callbacks.onVfxBurst?.('slash', ctx.ability?.element ?? 'physical', actor.transform.x, actor.transform.y + 1, actor.transform.z, 2.8);
+      if (ctx.ability?.isGapCloser || ctx.ability?.aimShape === 'dash_arrow') {
+        this.grantInvulnerability(ctx.caster.id, 0.35);
+      }
+      this.callbacks.onVfxBurst?.('slash', el, actor.transform.x, actor.transform.y + 1, actor.transform.z, 2.8);
       this.callbacks.onSound?.('dash');
       return true;
     });

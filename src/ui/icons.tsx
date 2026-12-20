@@ -36,11 +36,19 @@ export const ANIM_LABEL: Record<AnimationState, string> = {
   idle: 'Idle',
   walk: 'Caminhar',
   run: 'Correr',
+  jump: 'Pular',
   primary_attack: 'Ataque',
+  heavy_attack: 'Pesado',
+  ranged_shoot: 'Disparo',
+  cast_spell: 'Magia',
+  dodge_dash: 'Esquiva',
+  mounted_ride: 'Montaria',
+  vehicle_pilot: 'Pilotar',
   hit_react: 'Impacto',
   death: 'Derrota',
   fly: 'Voar',
   gallop: 'Galopar',
+  tpose: 'T-Pose',
 };
 
 export const SOCKET_LABEL: Record<SocketName, string> = {

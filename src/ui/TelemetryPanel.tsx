@@ -1,4 +1,4 @@
-import { Activity, Trash2, X } from 'lucide-react';
+import { Activity, Download, Trash2, X } from 'lucide-react';
 import type { SignalLogEntry } from '../core/SignalBus';
 import type { EngineHudState } from '../engine/GameEngine';
 
@@ -8,6 +8,7 @@ export interface TelemetryPanelProps {
   signalHistory: readonly SignalLogEntry[];
   studioOpen: boolean;
   onClearSignals: () => void;
+  onExportTelemetry: () => void;
   onClose: () => void;
 }
 
@@ -22,6 +23,7 @@ export function TelemetryPanel({
   signalHistory,
   studioOpen,
   onClearSignals,
+  onExportTelemetry,
   onClose,
 }: TelemetryPanelProps) {
   const decision = hud.lastDecision;
@@ -170,6 +172,15 @@ export function TelemetryPanel({
           )}
         </div>
       </section>
+      <button
+        type="button"
+        className="btn btn-sm btn-teal"
+        style={{ width: '100%' }}
+        onClick={onExportTelemetry}
+      >
+        <Download size={13} aria-hidden="true" />
+        Exportar Telemetria (.json)
+      </button>
     </aside>
   );
 }

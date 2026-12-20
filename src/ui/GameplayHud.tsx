@@ -12,7 +12,9 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Minus,
   MoreHorizontal,
+  Plus,
   Repeat,
   RotateCcw,
   Settings,
@@ -63,6 +65,11 @@ export interface GameplayHudProps {
   onRollback: () => void;
   onOpenTrace: () => void;
   onTriggerAbility: (index: number) => void;
+  onAbilityAimStart: (abilityId: string) => void;
+  onAbilityAimMove: (ndcX: number, ndcY: number) => void;
+  onAbilityAimRelease: () => void;
+  onAbilityAimCancel: () => void;
+  onZoomCamera: (delta: number) => void;
   onTriggerCraft: () => void;
   onTriggerDash: () => void;
   onToggleMount: () => void;
@@ -94,6 +101,11 @@ export function GameplayHud({
   onRollback,
   onOpenTrace,
   onTriggerAbility,
+  onAbilityAimStart,
+  onAbilityAimMove,
+  onAbilityAimRelease,
+  onAbilityAimCancel,
+  onZoomCamera,
   onTriggerCraft,
   onTriggerDash,
   onToggleMount,
@@ -113,6 +125,7 @@ export function GameplayHud({
   // Virtual joystick state
   const joyBaseRef = useRef<HTMLDivElement | null>(null);
   const joyPointerIdRef = useRef<number | null>(null);
+  const aimingPointerRef = useRef<number | null>(null);
   const [joyKnob, setJoyKnob] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isFullscreen, setIsFullscreen] = useState<boolean>(
     () => typeof document !== 'undefined' && Boolean(document.fullscreenElement),
@@ -717,6 +730,7 @@ export function GameplayHud({
                 const cdRatio = slot.maxCooldown > 0 ? Math.min(1, slot.cooldown / slot.maxCooldown) : 0;
                 const onCd = slot.cooldown > 0.05;
                 const elMeta = ELEMENT_UI[slot.element];
+                const slotIndex = hud.abilities.findIndex((a) => a.id === slot.id);
                 return (
                   <button
                     key={slot.id}
@@ -724,8 +738,42 @@ export function GameplayHud({
                     className="ability-slot"
                     style={{ '--el-color': elMeta.color } as CSSProperties}
                     disabled={onCd}
-                    onClick={() => onTriggerAbility(hud.abilities.findIndex((a) => a.id === slot.id))}
-                    title={`${slot.name} (${elMeta.label} • ${slot.energyCost} energia)`}
+                    onPointerDown={(e) => {
+                      if (onCd) return;
+                      e.stopPropagation();
+                      aimingPointerRef.current = e.pointerId;
+                      try {
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                      } catch {
+                        // Ignore capture errors on synthetic events
+                      }
+                      onAbilityAimStart(slot.id);
+                    }}
+                    onPointerMove={(e) => {
+                      if (aimingPointerRef.current !== e.pointerId) return;
+                      e.stopPropagation();
+                      const ndcX = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+                      const ndcY = -(e.clientY / Math.max(1, window.innerHeight)) * 2 + 1;
+                      onAbilityAimMove(ndcX, ndcY);
+                    }}
+                    onPointerUp={(e) => {
+                      if (aimingPointerRef.current !== e.pointerId) return;
+                      e.stopPropagation();
+                      aimingPointerRef.current = null;
+                      onAbilityAimRelease();
+                    }}
+                    onPointerCancel={(e) => {
+                      if (aimingPointerRef.current !== e.pointerId) return;
+                      aimingPointerRef.current = null;
+                      onAbilityAimCancel();
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onTriggerAbility(slotIndex);
+                      }
+                    }}
+                    title={`${slot.name} (${elMeta.label} • ${slot.energyCost} energia) — segure para mirar`}
                     aria-label={`${slot.name}${inputMode === 'keyboard' ? `, tecla ${idx + 1}` : inputMode === 'gamepad' ? `, botão ${gamepadSlotBadges[idx]}` : ''}${onCd ? `, recarga ${slot.cooldown.toFixed(1)}s` : ''}`}
                   >
                     {inputMode === 'gamepad' && (
@@ -769,6 +817,28 @@ export function GameplayHud({
                 <span className="ability-slot-label">{craftSlot?.canCraft ? 'Forjar!' : 'Forja'}</span>
               </button>
             </section>
+          </div>
+
+          {/* Compact Touch / Handheld Camera Zoom Pills */}
+          <div className="camera-zoom-pills" role="group" aria-label="Zoom da câmera">
+            <button
+              type="button"
+              className="zoom-pill-btn glass-panel"
+              onClick={() => onZoomCamera(-1.8)}
+              aria-label="Aproximar câmera"
+              title="Aproximar câmera (+)"
+            >
+              <Plus size={15} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="zoom-pill-btn glass-panel"
+              onClick={() => onZoomCamera(1.8)}
+              aria-label="Afastar câmera"
+              title="Afastar câmera (−)"
+            >
+              <Minus size={15} aria-hidden="true" />
+            </button>
           </div>
 
           {/* Mobile Touch Controls (auto-visible on coarse pointers / <= 820px) */}

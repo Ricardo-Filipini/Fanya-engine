@@ -66,13 +66,41 @@ interface ProjectileEntry {
   pulsePhase: number;
 }
 
+interface MeteorEntry {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  target: THREE.Vector3;
+  startPos: THREE.Vector3;
+  age: number;
+  duration: number;
+  delay: number;
+  radius: number;
+  color: string;
+  impacted: boolean;
+}
+
+interface BeamEntry {
+  group: THREE.Group;
+  outerMat: THREE.MeshBasicMaterial;
+  coreMat: THREE.MeshBasicMaterial;
+  age: number;
+  maxAge: number;
+}
+
+interface AfterimageEntry {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  age: number;
+  maxAge: number;
+}
+
 const MAX_PARTICLES = 180;
 const MAX_RINGS = 28;
 const MAX_SLASHES = 12;
 
 /**
  * Pre-allocated zero-GC-spike VFX pool for slashes, elemental bursts, elemental reactions,
- * hot-reload confirmation halos, and glowing projectiles.
+ * hot-reload confirmation halos, projectiles, meteor strikes, laser beams, and dash afterimages.
  */
 export class VfxPool {
   readonly group = new THREE.Group();
@@ -81,6 +109,9 @@ export class VfxPool {
   private rings: RingSlot[] = [];
   private slashes: SlashSlot[] = [];
   private projectiles = new Map<string, ProjectileEntry>();
+  private meteors: MeteorEntry[] = [];
+  private beams: BeamEntry[] = [];
+  private afterimages: AfterimageEntry[] = [];
 
   private particleGeoShard: THREE.OctahedronGeometry;
   private particleGeoSpark: THREE.SphereGeometry;
@@ -88,6 +119,8 @@ export class VfxPool {
   private slashGeo: THREE.RingGeometry;
   private projCoreGeo: THREE.SphereGeometry;
   private projHaloGeo: THREE.SphereGeometry;
+  private beamGeo: THREE.CylinderGeometry;
+  private afterimageGeo: THREE.CapsuleGeometry;
 
   private elapsed = 0;
 
@@ -104,6 +137,10 @@ export class VfxPool {
 
     this.projCoreGeo = new THREE.SphereGeometry(1, 12, 10);
     this.projHaloGeo = new THREE.SphereGeometry(1.65, 12, 10);
+    this.beamGeo = new THREE.CylinderGeometry(1, 1, 1, 10, 1, true);
+    this.beamGeo.rotateX(Math.PI * 0.5);
+    this.beamGeo.translate(0, 0, 0.5);
+    this.afterimageGeo = new THREE.CapsuleGeometry(0.42, 0.95, 6, 10);
 
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const geo = i % 2 === 0 ? this.particleGeoShard : this.particleGeoSpark;
@@ -453,6 +490,111 @@ export class VfxPool {
     }
   }
 
+  spawnMeteorStrike(target: THREE.Vector3, radius: number, color: string, count = 3): void {
+    const n = Math.max(1, Math.min(8, Math.round(count)));
+    for (let i = 0; i < n; i++) {
+      const spreadA = (i / Math.max(1, n)) * Math.PI * 2 + Math.random() * 0.6;
+      const spreadR = n === 1 ? 0 : Math.random() * Math.max(0.8, radius * 0.7);
+      const impact = new THREE.Vector3(
+        target.x + Math.cos(spreadA) * spreadR,
+        target.y,
+        target.z + Math.sin(spreadA) * spreadR,
+      );
+      const startPos = new THREE.Vector3(
+        impact.x + (Math.random() - 0.5) * 9,
+        impact.y + 22 + Math.random() * 8,
+        impact.z + (Math.random() - 0.5) * 9,
+      );
+      const mat = new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(this.projCoreGeo, mat);
+      mesh.scale.setScalar(Math.max(0.55, Math.min(1.6, radius * 0.2)));
+      mesh.visible = false;
+      this.group.add(mesh);
+      this.meteors.push({
+        mesh,
+        mat,
+        target: impact,
+        startPos,
+        age: 0,
+        duration: 0.48 + Math.random() * 0.14,
+        delay: i * 0.14,
+        radius: Math.max(1.5, radius),
+        color,
+        impacted: false,
+      });
+      // Warning impact ring on the ground
+      this.emitRing(new THREE.Vector3(impact.x, impact.y + 0.15, impact.z), color, 0.4, Math.max(1.8, radius * 0.62), 0.75 + i * 0.14);
+    }
+  }
+
+  spawnLaserBeam(
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    length: number,
+    width: number,
+    color: string,
+  ): void {
+    const group = new THREE.Group();
+    group.position.copy(origin);
+    const norm = dir.clone().normalize();
+    if (norm.lengthSq() > 0.001) {
+      group.lookAt(origin.clone().add(norm));
+    }
+
+    const outerMat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const coreMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      transparent: true,
+      opacity: 0.96,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+
+    const len = Math.max(1, length);
+    const w = Math.max(0.18, width * 0.5);
+    const outer = new THREE.Mesh(this.beamGeo, outerMat);
+    outer.scale.set(w, w, len);
+    const core = new THREE.Mesh(this.beamGeo, coreMat);
+    core.scale.set(w * 0.36, w * 0.36, len);
+    group.add(outer, core);
+    this.group.add(group);
+    this.beams.push({ group, outerMat, coreMat, age: 0, maxAge: 0.36 });
+
+    // Muzzle & tip sparks
+    const tip = origin.clone().addScaledVector(norm, len);
+    this.emitRing(origin, color, 0.2, w * 2.2, 0.28);
+    this.emitRing(tip, color, 0.2, w * 3.0, 0.32);
+  }
+
+  spawnDashAfterimage(origin: THREE.Vector3, color: string): void {
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.52,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(this.afterimageGeo, mat);
+    mesh.position.set(origin.x, origin.y + 0.95, origin.z);
+    this.group.add(mesh);
+    this.afterimages.push({ mesh, mat, age: 0, maxAge: 0.34 });
+    this.emitRing(new THREE.Vector3(origin.x, origin.y + 0.25, origin.z), color, 0.35, 1.8, 0.28);
+  }
+
   spawnProjectileMesh(id: string, element: ElementType, radius = 0.6): void {
     this.removeProjectileMesh(id);
     const palette = ELEMENT_COLORS[element] ?? ELEMENT_COLORS.arcane;
@@ -555,6 +697,62 @@ export class VfxPool {
       const pulse = 1 + Math.sin(this.elapsed * 18 + entry.pulsePhase) * 0.16;
       entry.halo.scale.setScalar(entry.core.scale.x * 2.15 * pulse);
     }
+
+    for (let i = this.meteors.length - 1; i >= 0; i--) {
+      const m = this.meteors[i];
+      m.age += step;
+      if (m.age < m.delay) continue;
+      const t = Math.min(1, (m.age - m.delay) / m.duration);
+      m.mesh.visible = true;
+      m.mesh.position.lerpVectors(m.startPos, m.target, t * t);
+      if (Math.random() < 0.65) {
+        this.emitParticle(m.mesh.position, m.color, (Math.random() - 0.5) * 2, 2.2, (Math.random() - 0.5) * 2, -2, 0.9, 0.7, 0.05, 0.24);
+      }
+      if (t >= 1 && !m.impacted) {
+        m.impacted = true;
+        this.emitRing(new THREE.Vector3(m.target.x, m.target.y + 0.2, m.target.z), m.color, 0.4, m.radius * 0.95, 0.52);
+        this.emitRing(new THREE.Vector3(m.target.x, m.target.y + 0.4, m.target.z), '#fef3c7', 0.25, m.radius * 0.65, 0.36);
+        for (let k = 0; k < 14; k++) {
+          const a = Math.random() * Math.PI * 2;
+          const spd = 4 + Math.random() * 8;
+          this.emitParticle(m.target, k % 2 === 0 ? '#fef3c7' : m.color, Math.cos(a) * spd, 4 + Math.random() * 7, Math.sin(a) * spd, -14, 0.94, 0.95, 0.08, 0.52);
+        }
+        this.group.remove(m.mesh);
+        m.mat.dispose();
+        this.meteors.splice(i, 1);
+      }
+    }
+
+    for (let i = this.beams.length - 1; i >= 0; i--) {
+      const b = this.beams[i];
+      b.age += step;
+      if (b.age >= b.maxAge) {
+        this.group.remove(b.group);
+        b.outerMat.dispose();
+        b.coreMat.dispose();
+        this.beams.splice(i, 1);
+        continue;
+      }
+      const t = b.age / b.maxAge;
+      const shrink = Math.max(0.05, 1 - t * 0.85);
+      b.group.scale.set(shrink, shrink, 1);
+      b.outerMat.opacity = (1 - t) * 0.72;
+      b.coreMat.opacity = (1 - t * t) * 0.96;
+    }
+
+    for (let i = this.afterimages.length - 1; i >= 0; i--) {
+      const a = this.afterimages[i];
+      a.age += step;
+      if (a.age >= a.maxAge) {
+        this.group.remove(a.mesh);
+        a.mat.dispose();
+        this.afterimages.splice(i, 1);
+        continue;
+      }
+      const t = a.age / a.maxAge;
+      a.mat.opacity = (1 - t) * 0.5;
+      a.mesh.scale.setScalar(1 + t * 0.16);
+    }
   }
 
   clear(): void {
@@ -573,6 +771,22 @@ export class VfxPool {
     for (const id of Array.from(this.projectiles.keys())) {
       this.removeProjectileMesh(id);
     }
+    for (const m of this.meteors) {
+      this.group.remove(m.mesh);
+      m.mat.dispose();
+    }
+    this.meteors = [];
+    for (const b of this.beams) {
+      this.group.remove(b.group);
+      b.outerMat.dispose();
+      b.coreMat.dispose();
+    }
+    this.beams = [];
+    for (const a of this.afterimages) {
+      this.group.remove(a.mesh);
+      a.mat.dispose();
+    }
+    this.afterimages = [];
   }
 
   dispose(): void {
@@ -598,5 +812,7 @@ export class VfxPool {
     this.slashGeo.dispose();
     this.projCoreGeo.dispose();
     this.projHaloGeo.dispose();
+    this.beamGeo.dispose();
+    this.afterimageGeo.dispose();
   }
 }

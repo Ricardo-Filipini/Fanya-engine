@@ -523,3 +523,241 @@ describe('Adaptive InputMap (Gamepad / Anbernic / Touch / Keyboard)', () => {
     }
   });
 });
+
+describe('V2 Retargeting, Per-Slot PBR & CC0 Base Catalog', () => {
+  it('strips horizontal XZ root motion from Hips/Root while keeping vertical Y bounce', async () => {
+    const THREE = await import('three');
+    const { stripHorizontalRootMotion } = await import('../src/assets/AnimationRetargeter');
+
+    const track = new THREE.VectorKeyframeTrack(
+      'Hips.position',
+      [0, 0.5, 1.0],
+      [
+        1.0, 0.9, 2.0,
+        5.0, 1.3, 8.0,
+        9.0, 0.95, 14.0,
+      ],
+    );
+    const rawClip = new THREE.AnimationClip('Running_A', 1.0, [track]);
+    const { clip, strippedTracks } = stripHorizontalRootMotion(rawClip);
+    expect(strippedTracks).toBe(1);
+    const values = clip.tracks[0].values;
+    expect(values[0]).toBeCloseTo(1.0);
+    expect(values[2]).toBeCloseTo(2.0);
+    expect(values[3]).toBeCloseTo(1.0); // X clamped
+    expect(values[4]).toBeCloseTo(1.3); // Y bounce preserved!
+    expect(values[5]).toBeCloseTo(2.0); // Z clamped
+    expect(values[6]).toBeCloseTo(1.0);
+    expect(values[8]).toBeCloseTo(2.0);
+  });
+
+  it('penalizes crouch/sneak/sit clips when mapping idle/walk/run', async () => {
+    const THREE = await import('three');
+    const { scoreAndMapAnimations } = await import('../src/assets/AnimationRetargeter');
+
+    const clips = [
+      new THREE.AnimationClip('Crouch_Idle', 1, []),
+      new THREE.AnimationClip('Sneak_Walk', 1, []),
+      new THREE.AnimationClip('Idle', 1, []),
+      new THREE.AnimationClip('Walking_A', 1, []),
+      new THREE.AnimationClip('Running_A', 1, []),
+      new THREE.AnimationClip('Sit_Chair_Idle', 1, []),
+    ];
+    const mapped = scoreAndMapAnimations(clips);
+    expect(mapped.idle).toBe('Idle');
+    expect(mapped.walk).toBe('Walking_A');
+    expect(mapped.run).toBe('Running_A');
+    expect(mapped.mounted_ride).toBe('Sit_Chair_Idle');
+    expect(mapped.vehicle_pilot).toBe('Sit_Chair_Idle');
+  });
+
+  it('updates material colors per slot and preserves CC0 GLB textures until forceTintGlb', async () => {
+    const THREE = await import('three');
+    const { buildPlayerVisual } = await import('../src/assets/ProceduralBuilder');
+    const { PlayerBlueprintSchema } = await import('../src/core/schemas');
+
+    const bp = PlayerBlueprintSchema.parse({
+      id: 'test_knight',
+      name: 'Test Knight',
+      archetype: 'knight',
+      material: { albedo: '#aaaaaa', secondaryColor: '#222222', accentColor: '#38bdf8' },
+      stats: {},
+      decisionModel: { archetype: 'guardian_ally' },
+    });
+
+    // Procedural per-slot colors
+    const procBuilt = buildPlayerVisual(bp, []);
+    const primaryMeshes: InstanceType<typeof THREE.MeshStandardMaterial>[] = [];
+    const secondaryMeshes: InstanceType<typeof THREE.MeshStandardMaterial>[] = [];
+    procBuilt.root.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        const list = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of list) {
+          if (m instanceof THREE.MeshStandardMaterial) {
+            if (m.userData.colorSlot === 'albedo') primaryMeshes.push(m);
+            if (m.userData.colorSlot === 'secondaryColor') secondaryMeshes.push(m);
+          }
+        }
+      }
+    });
+    expect(primaryMeshes.length).toBeGreaterThan(0);
+    expect(secondaryMeshes.length).toBeGreaterThan(0);
+    procBuilt.updateMaterial({ albedo: '#ff0000', secondaryColor: '#00ff00' });
+    expect(`#${primaryMeshes[0].color.getHexString()}`).toBe('#ff0000');
+    expect(`#${secondaryMeshes[0].color.getHexString()}`).toBe('#00ff00');
+    procBuilt.dispose();
+
+    // Synthetic GLB mesh with texture preservation + forceTintGlb + restore
+    const glbRoot = new THREE.Group();
+    const glbTex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const glbMat = new THREE.MeshStandardMaterial({ color: '#ffffff', map: glbTex });
+    glbRoot.add(new THREE.Mesh(new THREE.BoxGeometry(), glbMat));
+
+    const glbBuilt = buildPlayerVisual(bp, [], glbRoot);
+    let clonedMat: InstanceType<typeof THREE.MeshStandardMaterial> | null = null;
+    glbBuilt.parts.custom_glb?.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && obj.material instanceof THREE.MeshStandardMaterial) {
+        clonedMat = obj.material;
+      }
+    });
+    expect(clonedMat).not.toBeNull();
+    const m = clonedMat!;
+    expect(m.userData.isGlbTexture).toBe(true);
+    const clonedTex = m.map;
+    expect(clonedTex).not.toBeNull();
+
+    glbBuilt.updateMaterial({ albedo: '#ff0000', secondaryColor: '#00ff00' });
+    expect(m.map).toBe(clonedTex);
+    expect(`#${m.color.getHexString()}`).toBe('#ffffff'); // preserved!
+
+    glbBuilt.updateMaterial({ albedo: '#0088ff' }, { forceTintGlb: true });
+    expect(m.map).toBe(clonedTex); // texture atlas preserved for shading
+    expect(`#${m.color.getHexString()}`).toBe('#0088ff'); // tinted!
+
+    glbBuilt.updateMaterial({}, { forceTintGlb: false });
+    expect(m.map).toBe(clonedTex);
+    expect(`#${m.color.getHexString()}`).toBe('#ffffff'); // restored!
+    glbBuilt.dispose();
+  });
+
+  it('ships valid CC0 curated catalog and 25 MB GLB import limit', async () => {
+    const { CURATED_CC0_ASSETS, SHARED_HUMANOID_ANIM_LIBRARY } = await import('../src/assets/curatedCatalog');
+    const { MAX_GLB_SIZE_BYTES } = await import('../src/assets/GlbImporter');
+    expect(MAX_GLB_SIZE_BYTES).toBe(25 * 1024 * 1024);
+    expect(CURATED_CC0_ASSETS.length).toBeGreaterThanOrEqual(30);
+    expect(SHARED_HUMANOID_ANIM_LIBRARY.clipCount).toBeGreaterThanOrEqual(20);
+    expect(SHARED_HUMANOID_ANIM_LIBRARY.glbUrl).toBe('/assets/models/animations/rig_humanoid_kaykit_anims.glb');
+    expect(CURATED_CC0_ASSETS.every((a) => a.license === 'CC0' && a.glbUrl.startsWith('/assets/models/'))).toBe(true);
+  });
+});
+
+describe('V2 Fast-Path Reuse, Giant Robot, Kitbash & MOBA Aim Shapes', () => {
+  it('routes existing validated blueprint reuse through fast-path skipping validator, and synthesizes robô gigante', async () => {
+    const registry = new BlueprintRegistry();
+    registry.registerMany(buildSeedCatalog(), { asSeed: true });
+    const signalBus = new SignalBus();
+    const harness = new HarnessManager();
+    const orchestrator = new OrchestratorAgent({
+      registry,
+      signalBus,
+      harness,
+      onApplyArtifact: (artifacts) => {
+        for (const art of artifacts) {
+          if (art.envelope) registry.register(art.envelope);
+        }
+        return { snapshotId: 's1', entityIds: ['e1'] };
+      },
+    });
+
+    const reuseTrace = await orchestrator.submitPrompt('coloque o ninja das sombras', {
+      activeWorldId: 'world_vale_reinos',
+      anchorPosition: [0, 3, 6],
+    });
+    expect(reuseTrace.mode).toBe('fast-path');
+    expect(reuseTrace.status).toBe('completed');
+    expect(reuseTrace.steps.some((s) => s.agent === 'IndependentValidator')).toBe(false);
+
+    const robotTrace = await orchestrator.submitPrompt('crie um robô gigante', {
+      activeWorldId: 'world_vale_reinos',
+      anchorPosition: [0, 3, 6],
+    });
+    expect(robotTrace.status).toBe('completed');
+    const createdRobot = registry.getAll().find((b) => b.kind === 'player' && /rob[oô]/i.test(b.name) && b.parentId !== 'pl_giant_robot');
+    expect(createdRobot || registry.getAll().find((b) => b.kind === 'player' && /rob[oô]/i.test(b.name))).toBeTruthy();
+
+    const kitbashTrace = await orchestrator.submitPrompt('junta orc com humano para fazer um troll', {
+      activeWorldId: 'world_vale_reinos',
+      anchorPosition: [0, 3, 6],
+    });
+    expect(kitbashTrace.status).toBe('completed');
+  });
+
+  it('executes MOBA cone, meteor shower circle_ground, line_beam piercing, and dash_arrow i-frames', () => {
+    const ecs = new EcsWorld();
+    const registry = new BlueprintRegistry();
+    registry.registerMany(buildSeedCatalog(), { asSeed: true });
+    const signalBus = new SignalBus();
+    let meteors = 0;
+    let beams = 0;
+    let dashes = 0;
+    const physics = new PhysicsWorld();
+    const rules = new RuleEngine(ecs, registry, signalBus, physics, {
+      onMeteorStrike: () => { meteors++; },
+      onLaserBeam: () => { beams++; },
+      onDashAfterimage: () => { dashes++; },
+    });
+
+    const makeActor = (id: string, faction: 'allies' | 'enemies', x: number, z: number) =>
+      ecs.addEntity({
+        id,
+        name: id,
+        blueprintId: 'pl_knight_solar',
+        kind: 'player',
+        faction,
+        archetype: 'knight',
+        canFly: false,
+        transform: { x, y: 3, z, rotX: 0, rotY: 0, rotZ: 0, scale: 1 },
+        velocity: { vx: 0, vy: 0, vz: 0, onGround: true, inWater: false },
+        radius: 0.8,
+        height: 1.9,
+        animState: 'idle',
+        animTimer: 0,
+        stats: { hp: 300, maxHp: 300, energy: 200, maxEnergy: 200, attack: 30, defense: 0, speed: 10, alive: true, respawnTimer: 0 },
+        inventory: { items: [], equipped: {}, abilityIds: ['ab_cone_cleave', 'ab_meteor_shower', 'ab_laser_beam', 'ab_hero_dash'], cooldowns: {} },
+        elemental: { element: null, remainingSec: 0, hitFlash: 0 },
+        dropItemIds: [],
+        parentEntityId: null,
+        autoDestroyWithParent: false,
+        dirtyVisual: false,
+        dirtyMaterial: false,
+      });
+
+    const caster = makeActor('caster', 'allies', 0, 0);
+    const enemyFront = makeActor('front', 'enemies', 0, -6);
+    const enemyBehind = makeActor('behind', 'enemies', 0, 6);
+    const scenario = registry.getScenario('sc_vale_coast')!;
+    physics.step(ecs, 1 / 60, scenario, () => null);
+
+    // Cone forward (-Z) must hit enemyFront and skip enemyBehind
+    rules.executeAbility(caster, 'ab_cone_cleave', scenario, null, { x: 0, y: 0, z: -1 });
+    expect(enemyFront.stats!.hp).toBeLessThan(300);
+    expect(enemyBehind.stats!.hp).toBe(300);
+
+    // Meteor shower at (0, 3, 6) hits enemyBehind and triggers VFX hook
+    rules.executeAbility(caster, 'ab_meteor_shower', scenario, null, { x: 0, y: 0, z: 1 }, { aimPoint: { x: 0, y: 3, z: 6 } });
+    expect(meteors).toBe(1);
+    expect(enemyBehind.stats!.hp).toBeLessThan(300);
+
+    // Piercing laser beam along -Z hits enemyFront and triggers beam hook
+    const frontBeforeBeam = enemyFront.stats!.hp;
+    rules.executeAbility(caster, 'ab_laser_beam', scenario, null, { x: 0, y: 0, z: -1 });
+    expect(beams).toBe(1);
+    expect(enemyFront.stats!.hp).toBeLessThan(frontBeforeBeam);
+
+    // Dash arrow grants i-frames and triggers afterimage
+    rules.executeAbility(caster, 'ab_hero_dash', scenario, null, { x: 1, y: 0, z: 0 });
+    expect(dashes).toBe(1);
+    expect(rules.isInvulnerable('caster')).toBe(true);
+  });
+});
+

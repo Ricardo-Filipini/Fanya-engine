@@ -1,11 +1,17 @@
 import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
 import type { BlueprintRegistry } from '../core/BlueprintRegistry';
 import {
+  AnimationLibraryRecordSchema,
   BlueprintEnvelopeSchema,
+  RigProfileRecordSchema,
   SkillRecordSchema,
+  type AnimationLibraryRecord,
   type BlueprintEnvelope,
+  type RigProfileRecord,
   type SkillRecord,
 } from '../core/schemas';
+
+export type SupabaseConnectionMode = 'env-shared' | 'custom' | 'offline';
 
 export interface SupabaseConfig {
   url: string;
@@ -17,6 +23,24 @@ export interface AuthUserSummary {
   email?: string;
   displayName: string;
   avatarUrl?: string;
+}
+
+export type TelemetryEventType =
+  | 'glb_import_error'
+  | 'glb_import_ok'
+  | 'ai_job'
+  | 'perf_sample'
+  | 'combat_ability'
+  | 'studio_action'
+  | 'client_error'
+  | 'session_export';
+
+export interface TelemetryEventInput {
+  sessionId: string;
+  eventType: TelemetryEventType;
+  severity?: 'info' | 'warn' | 'error';
+  summary: string;
+  payload?: Record<string, unknown>;
 }
 
 interface BlueprintRow {
@@ -50,6 +74,32 @@ interface SkillRow {
   updated_at: string;
 }
 
+interface RigProfileRow {
+  id: string;
+  name: string;
+  archetype_family: RigProfileRecord['archetypeFamily'];
+  bone_aliases: Record<string, string[]> | null;
+  default_sockets: string[] | null;
+  description: string | null;
+  license: RigProfileRecord['license'];
+  created_at?: string;
+}
+
+interface AnimationLibraryRow {
+  id: string;
+  name: string;
+  rig_id: string;
+  glb_url: string;
+  clips: string[] | null;
+  state_mapping: Record<string, string> | null;
+  root_motion_stripped: boolean | null;
+  license: AnimationLibraryRecord['license'];
+  created_at?: string;
+}
+
+const MAX_GLB_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB (matches V2 migration 0002)
+const GLB_MAGIC_GLTF = 0x46546c67; // 'glTF' little-endian
+
 function readEnvVar(name: string): string {
   try {
     const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
@@ -57,6 +107,12 @@ function readEnvVar(name: string): string {
   } catch {
     return '';
   }
+}
+
+function hasValidGlbMagicHeader(buffer: ArrayBuffer): boolean {
+  if (buffer.byteLength < 12) return false;
+  const view = new DataView(buffer);
+  return view.getUint32(0, true) === GLB_MAGIC_GLTF;
 }
 
 function mapUser(user: User | null): AuthUserSummary | null {
@@ -112,13 +168,19 @@ function slugify(value: string): string {
 }
 
 export class SupabaseService {
+  private readonly envUrl: string;
+  private readonly envPublishableKey: string;
   private config: SupabaseConfig;
   private client: SupabaseClient | null = null;
 
   constructor(initial?: Partial<SupabaseConfig>) {
+    this.envUrl = readEnvVar('VITE_SUPABASE_URL');
+    this.envPublishableKey = readEnvVar('VITE_SUPABASE_PUBLISHABLE_KEY');
     this.config = {
-      url: (initial?.url ?? readEnvVar('VITE_SUPABASE_URL')).trim(),
-      publishableKey: (initial?.publishableKey ?? readEnvVar('VITE_SUPABASE_PUBLISHABLE_KEY')).trim(),
+      url: (initial?.url !== undefined ? initial.url : this.envUrl).trim(),
+      publishableKey: (
+        initial?.publishableKey !== undefined ? initial.publishableKey : this.envPublishableKey
+      ).trim(),
     };
     this.initClient();
   }
@@ -164,6 +226,16 @@ export class SupabaseService {
 
   isConfigured(): boolean {
     return this.client !== null;
+  }
+
+  getConnectionMode(): SupabaseConnectionMode {
+    if (!this.client) return 'offline';
+    const isSharedEnv =
+      Boolean(this.envUrl) &&
+      Boolean(this.envPublishableKey) &&
+      this.config.url === this.envUrl &&
+      this.config.publishableKey === this.envPublishableKey;
+    return isSharedEnv ? 'env-shared' : 'custom';
   }
 
   getEdgeFunctionUrl(functionName = 'openrouter-orchestrator'): string | undefined {
@@ -305,6 +377,60 @@ export class SupabaseService {
     }
   }
 
+  /** Uploads a GLB buffer up to 25 MB after validating its 4-byte 'glTF' binary magic header. */
+  async uploadGlb(
+    assetId: string,
+    buffer: ArrayBuffer,
+  ): Promise<{ ok: boolean; storagePath?: string; publicUrl?: string; error?: string }> {
+    if (!this.client) {
+      return { ok: false, error: 'Supabase não configurado (GLB mantido apenas localmente).' };
+    }
+    if (!buffer || buffer.byteLength === 0) {
+      return { ok: false, error: 'Buffer GLB vazio.' };
+    }
+    if (buffer.byteLength > MAX_GLB_UPLOAD_BYTES) {
+      return {
+        ok: false,
+        error: `GLB excede o limite de 25 MB (${(buffer.byteLength / (1024 * 1024)).toFixed(1)} MB).`,
+      };
+    }
+    if (!hasValidGlbMagicHeader(buffer)) {
+      return {
+        ok: false,
+        error: 'Cabeçalho binário inválido: o arquivo não possui assinatura mágica "glTF".',
+      };
+    }
+
+    const user = await this.getCurrentUser();
+    if (!user) {
+      return { ok: false, error: 'Faça login com Google para enviar arquivos GLB.' };
+    }
+
+    const safeId = slugify(assetId);
+    const path = `${user.id}/${safeId}.glb`;
+
+    try {
+      const { error: uploadError } = await this.client.storage
+        .from('glb-models')
+        .upload(path, buffer, {
+          contentType: 'model/gltf-binary',
+          upsert: true,
+        });
+      if (uploadError) {
+        return { ok: false, error: uploadError.message };
+      }
+
+      const { data: pubData } = this.client.storage.from('glb-models').getPublicUrl(path);
+      return {
+        ok: true,
+        storagePath: path,
+        publicUrl: pubData?.publicUrl,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Erro ao enviar GLB.' };
+    }
+  }
+
   async publishBlueprint(
     bp: BlueprintEnvelope,
     glbBuffer?: ArrayBuffer,
@@ -322,17 +448,11 @@ export class SupabaseService {
       let storagePath = bp.glbStoragePath;
 
       if (glbBuffer && glbBuffer.byteLength > 0) {
-        const path = `${user.id}/${bp.id}.glb`;
-        const { error: uploadError } = await this.client.storage
-          .from('glb-models')
-          .upload(path, glbBuffer, {
-            contentType: 'model/gltf-binary',
-            upsert: true,
-          });
-        if (uploadError) {
-          return { ok: false, error: uploadError.message };
+        const up = await this.uploadGlb(bp.id, glbBuffer);
+        if (!up.ok) {
+          return { ok: false, error: up.error };
         }
-        storagePath = path;
+        storagePath = up.storagePath;
       }
 
       const { error } = await this.client.from('blueprints').upsert(
@@ -370,6 +490,84 @@ export class SupabaseService {
       return await data.arrayBuffer();
     } catch {
       return null;
+    }
+  }
+
+  async loadRigProfiles(): Promise<RigProfileRecord[]> {
+    if (!this.client) return [];
+    try {
+      const { data, error } = await this.client
+        .from('rig_profiles')
+        .select('id, name, archetype_family, bone_aliases, default_sockets, description, license, created_at')
+        .limit(60);
+      if (error || !Array.isArray(data)) return [];
+
+      const out: RigProfileRecord[] = [];
+      for (const row of data as RigProfileRow[]) {
+        const parsed = RigProfileRecordSchema.safeParse({
+          id: row.id,
+          name: row.name,
+          archetypeFamily: row.archetype_family,
+          boneAliases: row.bone_aliases ?? {},
+          defaultSockets: Array.isArray(row.default_sockets) ? row.default_sockets : [],
+          description: row.description ?? '',
+          license: row.license,
+          createdAt: row.created_at,
+        });
+        if (parsed.success) out.push(parsed.data);
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  async loadAnimationLibraries(): Promise<AnimationLibraryRecord[]> {
+    if (!this.client) return [];
+    try {
+      const { data, error } = await this.client
+        .from('animation_libraries')
+        .select('id, name, rig_id, glb_url, clips, state_mapping, root_motion_stripped, license, created_at')
+        .limit(80);
+      if (error || !Array.isArray(data)) return [];
+
+      const out: AnimationLibraryRecord[] = [];
+      for (const row of data as AnimationLibraryRow[]) {
+        const parsed = AnimationLibraryRecordSchema.safeParse({
+          id: row.id,
+          name: row.name,
+          rigId: row.rig_id,
+          glbUrl: row.glb_url,
+          clips: Array.isArray(row.clips) ? row.clips : [],
+          stateMapping: row.state_mapping ?? {},
+          rootMotionStripped: row.root_motion_stripped ?? true,
+          license: row.license,
+          createdAt: row.created_at,
+        });
+        if (parsed.success) out.push(parsed.data);
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  /** Fire-and-forget safe telemetry logger respecting RLS (owner_id nullable for guest playtests). */
+  async logTelemetryEvent(ev: TelemetryEventInput): Promise<void> {
+    if (!this.client) return;
+    try {
+      const user = await this.getCurrentUser();
+      await this.client.from('telemetry_events').insert({
+        session_id: ev.sessionId.slice(0, 80) || 'anonymous',
+        owner_id: user?.id ?? null,
+        event_type: ev.eventType,
+        severity: ev.severity ?? 'info',
+        summary: ev.summary.slice(0, 400),
+        payload_json: ev.payload ?? {},
+        app_version: '2.0.0',
+      });
+    } catch {
+      // Never throw from telemetry logging
     }
   }
 

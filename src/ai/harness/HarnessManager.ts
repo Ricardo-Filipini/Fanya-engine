@@ -7,6 +7,7 @@ import skillAbilityEventRaw from '../../../skills/create-ability-event/SKILL.md?
 import {
   OkfNodeRecordSchema,
   SkillRecordSchema,
+  type AiJobTrace,
   type OkfNodeRecord,
   type SkillRecord,
 } from '../../core/schemas';
@@ -14,10 +15,24 @@ import {
 export interface HarnessHistoryEntry {
   id: number;
   timestamp: number;
-  action: 'load_builtin' | 'select_context' | 'save_skill' | 'load_saved_skills';
+  action: 'load_builtin' | 'select_context' | 'save_skill' | 'load_saved_skills' | 'record_trace';
   summary: string;
   skillIds: string[];
   okfIds: string[];
+}
+
+export interface HarnessTraceSummary {
+  id: string;
+  timestamp: number;
+  prompt: string;
+  mode: AiJobTrace['mode'];
+  status: AiJobTrace['status'];
+  provider: AiJobTrace['provider'];
+  usedSkills: string[];
+  usedOkf: string[];
+  validatorScore?: number;
+  resultSummary?: string;
+  fastPathSkippedValidator: boolean;
 }
 
 interface ParsedFrontmatter {
@@ -184,6 +199,7 @@ export class HarnessManager {
   private skills = new Map<string, SkillRecord>();
   private okfNodes = new Map<string, OkfNodeRecord>();
   private history: HarnessHistoryEntry[] = [];
+  private recentTraces: HarnessTraceSummary[] = [];
   private invariantsMd = '';
   private indexMd = '';
   private seq = 0;
@@ -389,6 +405,54 @@ export class HarnessManager {
         [],
       );
     }
+  }
+
+  /** Records job trace metrics without applying validation or RSI penalties to fast-path reuse. */
+  recordJobTrace(
+    trace: Pick<
+      AiJobTrace,
+      | 'id'
+      | 'prompt'
+      | 'mode'
+      | 'status'
+      | 'provider'
+      | 'usedSkills'
+      | 'usedOkf'
+      | 'validatorScore'
+      | 'resultSummary'
+    >,
+  ): void {
+    const fastPathSkippedValidator =
+      trace.mode === 'fast-path' && trace.validatorScore === undefined;
+    const summary: HarnessTraceSummary = {
+      id: trace.id,
+      timestamp: Date.now(),
+      prompt: trace.prompt.slice(0, 180),
+      mode: trace.mode,
+      status: trace.status,
+      provider: trace.provider,
+      usedSkills: [...trace.usedSkills],
+      usedOkf: [...trace.usedOkf],
+      validatorScore: trace.validatorScore,
+      resultSummary: trace.resultSummary?.slice(0, 240),
+      fastPathSkippedValidator,
+    };
+    this.recentTraces.unshift(summary);
+    if (this.recentTraces.length > 40) {
+      this.recentTraces.pop();
+    }
+    this.recordHistory(
+      'record_trace',
+      fastPathSkippedValidator
+        ? `Fast-Path reutilizou catálogo validado (${trace.status}).`
+        : `Trace [${trace.mode}/${trace.status}]: "${trace.prompt.slice(0, 42)}"`,
+      trace.usedSkills,
+      trace.usedOkf,
+    );
+  }
+
+  getRecentTraces(limit = 20): readonly HarnessTraceSummary[] {
+    return this.recentTraces.slice(0, Math.max(1, limit));
   }
 
   getHistory(): readonly HarnessHistoryEntry[] {

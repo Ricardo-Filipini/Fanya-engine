@@ -52,13 +52,31 @@ export const AnimationStateSchema = z.enum([
   'idle',
   'walk',
   'run',
+  'jump',
   'primary_attack',
+  'heavy_attack',
+  'ranged_shoot',
+  'cast_spell',
+  'dodge_dash',
+  'mounted_ride',
+  'vehicle_pilot',
   'hit_react',
   'death',
   'fly',
   'gallop',
+  'tpose',
 ]);
 export type AnimationState = z.infer<typeof AnimationStateSchema>;
+
+export const AimShapeSchema = z.enum([
+  'instant',
+  'cone',
+  'circle_self',
+  'circle_ground',
+  'line_beam',
+  'dash_arrow',
+]);
+export type AimShape = z.infer<typeof AimShapeSchema>;
 
 export const MaterialGraphNodeTypeSchema = z.enum([
   'color',
@@ -283,19 +301,69 @@ export const ScenarioBlueprintSchema = z.object({
 });
 export type ScenarioBlueprint = z.infer<typeof ScenarioBlueprintSchema>;
 
+export const ModularAccessorySchema = z.enum([
+  'hat',
+  'ears',
+  'horns',
+  'wings',
+  'jetpack',
+  'halo',
+  'visor',
+  'crown',
+]);
+export type ModularAccessory = z.infer<typeof ModularAccessorySchema>;
+
+export const PartScalesSchema = z.object({
+  head: clampNum(0.4, 2.5).default(1),
+  ears: clampNum(0.4, 3.0).default(1),
+  torso: clampNum(0.5, 2.2).default(1),
+  arms: clampNum(0.5, 2.2).default(1),
+  legs: clampNum(0.5, 2.2).default(1),
+});
+export type PartScales = z.infer<typeof PartScalesSchema>;
+
 // Layer 3: Player (Unified Actor: Hero, NPC, Mob, Boss, Mountable Creature)
 export const PlayerBlueprintSchema = z.object({
   id: z.string().min(1).max(120),
   name: z.string().min(1).max(80),
   archetype: z
-    .enum(['knight', 'mage', 'ranger', 'orc', 'boss_orc', 'dragon', 'horse', 'wolf', 'golem', 'pirate', 'pilot', 'drone', 'custom'])
+    .enum([
+      'knight',
+      'mage',
+      'ranger',
+      'orc',
+      'boss_orc',
+      'dragon',
+      'horse',
+      'wolf',
+      'golem',
+      'pirate',
+      'pilot',
+      'drone',
+      'robot',
+      'mech',
+      'ninja',
+      'elf',
+      'archer',
+      'demon',
+      'troll',
+      'giant',
+      'cyberpunk',
+      'sport',
+      'skeleton',
+      'custom',
+    ])
     .default('knight'),
   faction: FactionSchema.default('allies'),
   rigPreset: RigPresetSchema.default('humanoid_v1'),
+  rigId: z.string().max(80).optional(),
   scale: clampNum(0.4, 6.0).default(1.0),
   mountable: z.boolean().default(false),
   canFly: z.boolean().default(false),
   glbAssetId: z.string().max(160).optional(),
+  glbUrl: z.string().max(400).optional(),
+  partScales: PartScalesSchema.optional(),
+  modularAccessories: z.array(ModularAccessorySchema).max(8).optional(),
   material: PbrMaterialSpecSchema,
   extraParts: z.array(ProceduralPartSpecSchema).max(24).default([]),
   auraElement: ElementTypeSchema.optional(),
@@ -318,12 +386,14 @@ export const ItemBlueprintSchema = z.object({
   id: z.string().min(1).max(120),
   name: z.string().min(1).max(80),
   itemType: z.enum(['weapon', 'armor', 'cape', 'consumable', 'resource', 'vehicle', 'prop']),
-  vehicleClass: z.enum(['car', 'ship', 'spaceship']).optional(),
+  vehicleClass: z.enum(['car', 'ship', 'spaceship', 'motorcycle', 'tank', 'plane', 'mech']).optional(),
+  weaponCategory: z.enum(['melee', 'bow', 'gun', 'staff', 'shield', 'hat', 'armor']).optional(),
   rigPreset: RigPresetSchema.default('prop_static'),
   socket: SocketNameSchema.optional(),
   element: ElementTypeSchema.default('physical'),
   scale: clampNum(0.1, 25.0).default(1.0),
   glbAssetId: z.string().max(160).optional(),
+  glbUrl: z.string().max(400).optional(),
   material: PbrMaterialSpecSchema,
   parts: z.array(ProceduralPartSpecSchema).max(24).default([]),
   modifiers: z
@@ -366,6 +436,12 @@ export const AbilityBlueprintSchema = z.object({
   cooldown: clampNum(0.25, 60).default(1.0),
   energyCost: clampNum(0, 200).default(10),
   range: clampNum(1.5, 90).default(4.5),
+  aimShape: AimShapeSchema.default('instant'),
+  coneAngleDeg: clampNum(15, 160).default(70),
+  aoeRadius: clampNum(1, 25).default(6),
+  beamWidth: clampNum(0.6, 6).default(2.2),
+  isGapCloser: z.boolean().default(false),
+  meteorCount: clampNum(0, 8).default(0),
   inputs: z.array(z.string().max(48)).max(8).default(['target_direction', 'caster_stats']),
   outputs: z.array(z.string().max(48)).max(8).default(['damage', 'signal']),
   formula: z.string().max(120).default('attack * 1.2 + weaponBonus - targetDefense * 0.35'),
@@ -538,6 +614,31 @@ export const MultiplayerStatePacketSchema = z.object({
 });
 export type MultiplayerStatePacket = z.infer<typeof MultiplayerStatePacketSchema>;
 
+export const RigProfileRecordSchema = z.object({
+  id: z.string().min(1).max(80),
+  name: z.string().min(1).max(100),
+  archetypeFamily: z.enum(['humanoid', 'quadruped', 'winged', 'mech', 'vehicle', 'prop']),
+  boneAliases: z.record(z.string(), z.array(z.string())).default({}),
+  defaultSockets: z.array(SocketNameSchema).default([]),
+  description: z.string().max(400).default(''),
+  license: z.enum(['CC0', 'CC-BY', 'PROPRIETARY', 'GENERATED']).default('CC0'),
+  createdAt: z.string().optional(),
+});
+export type RigProfileRecord = z.infer<typeof RigProfileRecordSchema>;
+
+export const AnimationLibraryRecordSchema = z.object({
+  id: z.string().min(1).max(120),
+  name: z.string().min(1).max(100),
+  rigId: z.string().min(1).max(80),
+  glbUrl: z.string().max(400),
+  clips: z.array(z.string().max(120)).default([]),
+  stateMapping: z.record(z.string(), z.string()).default({}),
+  rootMotionStripped: z.boolean().default(true),
+  license: z.enum(['CC0', 'CC-BY', 'PROPRIETARY', 'GENERATED']).default('CC0'),
+  createdAt: z.string().optional(),
+});
+export type AnimationLibraryRecord = z.infer<typeof AnimationLibraryRecordSchema>;
+
 export interface GlbImportReport {
   fileName: string;
   fileSizeBytes: number;
@@ -546,6 +647,11 @@ export interface GlbImportReport {
   originalHeight: number;
   normalizedScale: number;
   detectedBones: string[];
+  rawAnimations: string[];
+  detectedRigId?: string;
+  hasSkeleton: boolean;
+  rootMotionStripped: boolean;
+  retargetedFromLibrary?: string;
   mappedSockets: SocketName[];
   mappedAnimations: Record<string, string>;
   warnings: string[];

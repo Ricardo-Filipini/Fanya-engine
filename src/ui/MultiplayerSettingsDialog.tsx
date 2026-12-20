@@ -15,8 +15,8 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import type { OpenRouterConfig } from '../ai/providers/OpenRouterClient';
-import type { AuthUserSummary } from '../backend/SupabaseService';
+import { OPENROUTER_MODEL_PRESETS, type OpenRouterConfig } from '../ai/providers/OpenRouterClient';
+import type { AuthUserSummary, SupabaseConnectionMode } from '../backend/SupabaseService';
 import type { MultiplayerPeer } from '../core/schemas';
 import type { InputDeviceMode, InputPreference } from '../core/SignalBus';
 import type { MultiplayerTransport } from '../net/MultiplayerManager';
@@ -44,6 +44,7 @@ export interface MultiplayerSettingsDialogProps {
   supabaseUrl: string;
   supabaseKey: string;
   supabaseConfigured: boolean;
+  supabaseConnectionMode: SupabaseConnectionMode;
   authUser: AuthUserSummary | null;
   onSaveSupabase: (url: string, key: string) => Promise<void>;
   onGoogleLogin: () => Promise<string | null>;
@@ -102,6 +103,7 @@ export function MultiplayerSettingsDialog({
   supabaseUrl,
   supabaseKey,
   supabaseConfigured,
+  supabaseConnectionMode,
   authUser,
   onSaveSupabase,
   onGoogleLogin,
@@ -374,6 +376,10 @@ export function MultiplayerSettingsDialog({
 
         {tab === 'ai' && (
           <>
+            <div className="info-callout">
+              Quando o <strong>Supabase compartilhado</strong> está ativo, você não precisa digitar chaves de IA — o servidor roteia via Edge Function automaticamente. Chaves próprias (BYOK) são opcionais abaixo.
+            </div>
+
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               <span className="chip">
                 Modo ativo:{' '}
@@ -381,35 +387,63 @@ export function MultiplayerSettingsDialog({
                   {openRouterActiveMode === 'byok'
                     ? 'BYOK (OpenRouter direto)'
                     : openRouterActiveMode === 'edge'
-                      ? 'Edge Function Proxy'
+                      ? 'Edge Function Compartilhada'
                       : 'Sintetizador Local'}
                 </strong>
               </span>
               <span className="chip">Zero eval • Zod clamping</span>
             </div>
 
-            <label className="field">
-              <span className="field-label">OpenRouter API Key (salva apenas no IndexedDB local)</span>
-              <input
-                type="password"
-                className="input mono"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="sk-or-v1-..."
-                autoComplete="off"
-              />
-            </label>
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <h2 className="studio-section-title">Presets de Modelos (Free / Fast)</h2>
+              <div className="studio-chip-grid">
+                {OPENROUTER_MODEL_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`chip chip-btn${preset.free ? ' chip-success' : ''}`}
+                    title={preset.note}
+                    onClick={() => {
+                      if (preset.recommendedRoles.includes('orchestrator')) setOrchModel(preset.id);
+                      if (preset.recommendedRoles.includes('fast')) setFastModel(preset.id);
+                      if (preset.recommendedRoles.includes('vision')) setVisionModel(preset.id);
+                      if (preset.recommendedRoles.includes('validator')) setValidatorModel(preset.id);
+                      showTempFeedback(`Preset aplicado: ${preset.label}`);
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </section>
 
-            <label className="field">
-              <span className="field-label">Edge Function URL (opcional — substitui BYOK no browser)</span>
-              <input
-                type="url"
-                className="input mono"
-                value={edgeUrl}
-                onChange={(e) => setEdgeUrl(e.target.value)}
-                placeholder="https://seu-projeto.supabase.co/functions/v1/openrouter-orchestrator"
-              />
-            </label>
+            <details className="md-details">
+              <summary>Configuração Avançada / BYOK Opcional (API Key própria)</summary>
+              <div style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <label className="field">
+                  <span className="field-label">OpenRouter API Key (salva apenas no IndexedDB local)</span>
+                  <input
+                    type="password"
+                    className="input mono"
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    placeholder="sk-or-v1-..."
+                    autoComplete="off"
+                  />
+                </label>
+
+                <label className="field">
+                  <span className="field-label">Edge Function URL (opcional — substitui BYOK no browser)</span>
+                  <input
+                    type="url"
+                    className="input mono"
+                    value={edgeUrl}
+                    onChange={(e) => setEdgeUrl(e.target.value)}
+                    placeholder="https://seu-projeto.supabase.co/functions/v1/openrouter-orchestrator"
+                  />
+                </label>
+              </div>
+            </details>
 
             <div className="two-col-form">
               <label className="field">
@@ -486,16 +520,28 @@ export function MultiplayerSettingsDialog({
 
         {tab === 'supabase' && (
           <>
-            <div className="info-callout">
-              O projeto existente <span className="mono">fanya-mvp</span> é mantido intacto. Configure abaixo apenas se desejar apontar para um projeto Supabase dedicado à engine.
-            </div>
-
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <span className={`chip ${supabaseConfigured ? 'chip-success' : 'chip-cyan'}`}>
-                {supabaseConfigured ? 'Supabase Conectado' : 'Local-First Ativo'}
+              <span
+                className={`chip ${
+                  supabaseConnectionMode === 'env-shared'
+                    ? 'chip-success'
+                    : supabaseConnectionMode === 'custom'
+                      ? 'chip-cyan'
+                      : 'chip-amber'
+                }`}
+              >
+                {supabaseConnectionMode === 'env-shared'
+                  ? 'Supabase compartilhado conectado (sem precisar digitar chave)'
+                  : supabaseConnectionMode === 'custom'
+                    ? 'Supabase customizado'
+                    : 'Modo offline local'}
               </span>
               <span className="chip mono">Storage: {storageMode}</span>
               <span className="chip mono">Render: {backend.toUpperCase()}</span>
+            </div>
+
+            <div className="info-callout">
+              O projeto existente <span className="mono">fanya-mvp</span> é mantido intacto. Configure abaixo apenas se desejar apontar para um projeto Supabase dedicado à engine.
             </div>
 
             <label className="field">

@@ -1,20 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { OpenRouterConfig } from './ai/providers/OpenRouterClient';
-import type { AuthUserSummary } from './backend/SupabaseService';
+import type { AuthUserSummary, SupabaseConnectionMode } from './backend/SupabaseService';
 import type {
+  AbilityBlueprint,
   AiJobTrace,
   AiProactiveSuggestion,
+  AnimationLibraryRecord,
   AnimationState,
   BlueprintEnvelope,
   ElementType,
   GlbImportReport,
+  ModularAccessory,
   MultiplayerPeer,
   OkfNodeRecord,
+  PartScales,
   PbrMaterialSpec,
+  RigProfileRecord,
   SkillRecord,
 } from './core/schemas';
 import type { EngineMode, InputPreference, SignalLogEntry } from './core/SignalBus';
-import { GameEngine, type EngineHudState } from './engine/GameEngine';
+import {
+  GameEngine,
+  type EngineHudState,
+  type GlbErrorRecord,
+  type StudioViewMode,
+} from './engine/GameEngine';
 import type { MultiplayerTransport } from './net/MultiplayerManager';
 import type { QualityTierSetting } from './render/RendererBootstrap';
 import { AiCreatorBar, type AiAttachmentDraft } from './ui/AiCreatorBar';
@@ -24,7 +34,7 @@ import { HarnessRsiDrawer } from './ui/HarnessRsiDrawer';
 import { HubOverlay } from './ui/HubOverlay';
 import { MultiplayerSettingsDialog, type SettingsTab } from './ui/MultiplayerSettingsDialog';
 import { OntologyCatalogDrawer } from './ui/OntologyCatalogDrawer';
-import { StudioPanel } from './ui/StudioPanel';
+import { StudioPanel, type GlbImportCategory } from './ui/StudioPanel';
 import { TelemetryPanel } from './ui/TelemetryPanel';
 
 const DEFAULT_OR_CONFIG: OpenRouterConfig = {
@@ -98,6 +108,7 @@ export function App() {
   const engineRef = useRef<GameEngine | null>(null);
   const authUnsubRef = useRef<(() => void) | null>(null);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const studioPickDownRef = useRef<{ x: number; y: number } | null>(null);
 
   const [hud, setHud] = useState<EngineHudState>(INITIAL_HUD);
   const [frameTimeMs, setFrameTimeMs] = useState(16.7);
@@ -113,13 +124,19 @@ export function App() {
   const [jobs, setJobs] = useState<AiJobTrace[]>([]);
   const [proactiveSuggestion, setProactiveSuggestion] = useState<AiProactiveSuggestion | null>(null);
 
-  // Panels / Dialogs
+  // Panels / Dialogs / Studio V2
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [harnessOpen, setHarnessOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('multiplayer');
   const [telemetryOpen, setTelemetryOpen] = useState(false);
   const [lastGlbReport, setLastGlbReport] = useState<GlbImportReport | null>(null);
+  const [glbError, setGlbError] = useState<GlbErrorRecord | null>(null);
+  const [studioViewMode, setStudioViewMode] = useState<StudioViewMode>('inspect');
+  const [studioTPose, setStudioTPose] = useState(false);
+  const [studioSelectedPart, setStudioSelectedPart] = useState<string | null>(null);
+  const [rigProfiles, setRigProfiles] = useState<RigProfileRecord[]>([]);
+  const [animationLibraries, setAnimationLibraries] = useState<AnimationLibraryRecord[]>([]);
 
   // Multiplayer & External Configs
   const [mpRoomId, setMpRoomId] = useState<string | null>(null);
@@ -128,6 +145,7 @@ export function App() {
   const [orConfig, setOrConfig] = useState<OpenRouterConfig>(DEFAULT_OR_CONFIG);
   const [supaUrl, setSupaUrl] = useState('');
   const [supaKey, setSupaKey] = useState('');
+  const [supaConnMode, setSupaConnMode] = useState<SupabaseConnectionMode>('offline');
   const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
   const [qualitySetting, setQualitySetting] = useState<QualityTierSetting>('auto');
 
@@ -147,6 +165,9 @@ export function App() {
     setSkills(engine.harness.getSkills());
     setOkfNodes(engine.harness.getOkfNodes());
     setJobs([...engine.orchestrator.getJobs()]);
+    setRigProfiles(engine.getRigProfiles());
+    setAnimationLibraries(engine.getAnimationLibraries());
+    setSupaConnMode(engine.supabase.getConnectionMode());
     setHud(engine.getHudState());
   }, []);
 
@@ -515,7 +536,10 @@ export function App() {
       engine.getHudState().studioBlueprintId ??
       engine.registry.getByKind('player')[0]?.id ??
       'pl_knight_solar';
+    setStudioSelectedPart(null);
     engine.openInStudio(fallbackId);
+    setRigProfiles(engine.getRigProfiles());
+    setAnimationLibraries(engine.getAnimationLibraries());
     setHud(engine.getHudState());
   }, []);
 
@@ -535,24 +559,29 @@ export function App() {
   );
 
   const handleImportGlb = useCallback(
-    async (file: File) => {
+    async (file: File, category: GlbImportCategory = 'player') => {
       const engine = engineRef.current;
       if (!engine) return;
       try {
-        const report = await engine.importGlbFile(file, 'player');
+        const report = await engine.importGlbFile(file, category);
+        setGlbError(null);
         setLastGlbReport(report);
+        setStudioSelectedPart(null);
         engine.openInStudio(report.blueprint.id);
         setHud(engine.getHudState());
       } catch (err) {
-        pushToast({
-          id: `glb_err_${Date.now()}`,
-          level: 'error',
-          title: 'Falha ao importar .GLB',
-          detail: err instanceof Error ? err.message : 'Verifique se o arquivo é válido.',
-        });
+        const recorded = engine.getLastGlbError() ?? {
+          fileName: file.name,
+          message: err instanceof Error ? err.message : 'Verifique se o arquivo é válido.',
+          at: Date.now(),
+        };
+        setGlbError(recorded);
+        if (engine.getMode() !== 'studio') {
+          handleOpenStudio();
+        }
       }
     },
-    [pushToast],
+    [handleOpenStudio],
   );
 
   const handleSubmitAi = useCallback(
@@ -596,17 +625,102 @@ export function App() {
       patch: Partial<PbrMaterialSpec>,
       scale: number,
       aura: ElementType | null,
-      equipItemId?: string,
+      extras: {
+        equipItemId?: string;
+        modularAccessories?: ModularAccessory[];
+        partScales?: PartScales;
+      },
     ) => {
       const engine = engineRef.current;
       if (!engine) return;
-      const forked = engine.forkFromStudio(newName, patch, scale, aura, equipItemId);
+      const forked = engine.forkFromStudio(newName, patch, scale, aura, extras.equipItemId);
       if (forked) {
+        if (forked.kind === 'player' && (extras.modularAccessories || extras.partScales)) {
+          const updated: BlueprintEnvelope = {
+            ...forked,
+            payload: {
+              ...forked.payload,
+              ...(extras.modularAccessories ? { modularAccessories: extras.modularAccessories } : {}),
+              ...(extras.partScales ? { partScales: extras.partScales } : {}),
+            },
+          };
+          engine.registry.register(updated);
+          void engine.storage.saveBlueprint(updated);
+          void engine.supabase.publishBlueprint(updated);
+        }
         setHud(engine.getHudState());
       }
     },
     [],
   );
+
+  const handleSaveOrForkAbility = useCallback(
+    (ability: AbilityBlueprint, asFork: boolean, sourceId?: string) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      if (asFork && sourceId && engine.registry.get(sourceId)) {
+        const forked = engine.registry.forkBlueprint(sourceId, {
+          name: ability.name,
+          description: ability.description,
+          payloadPatch: ability as unknown as Record<string, unknown>,
+        });
+        if (forked) {
+          void engine.storage.saveBlueprint(forked);
+          void engine.supabase.publishBlueprint(forked);
+          pushToast({
+            id: `ab_fork_${Date.now()}`,
+            level: 'success',
+            title: `Habilidade forkada: ${forked.name}`,
+          });
+        }
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const existing = engine.registry.get(ability.id);
+      const env: BlueprintEnvelope = {
+        id: ability.id,
+        kind: 'ability',
+        name: ability.name,
+        description: ability.description,
+        tags: [ability.element, ability.aimShape, 'ability'],
+        parentId: existing?.parentId ?? null,
+        ownerId: existing?.ownerId ?? 'local-creator',
+        visibility: 'public',
+        license: existing?.license ?? 'GENERATED',
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        payload: ability as unknown as Record<string, unknown>,
+      };
+      engine.registry.register(env);
+      void engine.storage.saveBlueprint(env);
+      void engine.supabase.publishBlueprint(env);
+      pushToast({
+        id: `ab_save_${Date.now()}`,
+        level: 'success',
+        title: `Habilidade salva: ${ability.name}`,
+      });
+    },
+    [pushToast],
+  );
+
+  const handleExportTelemetry = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const json = engine.exportTelemetryReport();
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fanya-telemetria-${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    pushToast({
+      id: `tel_exp_${Date.now()}`,
+      level: 'success',
+      title: 'Telemetria exportada (.json)',
+    });
+  }, [pushToast]);
 
   const handleEvolveSkill = useCallback(
     async (feedback: string, targetSkillId?: string) => {
@@ -657,6 +771,7 @@ export function App() {
       engine.openRouter.configure({ supabasePublishableKey: cleanKey });
       setSupaUrl(cleanUrl);
       setSupaKey(cleanKey);
+      setSupaConnMode(engine.supabase.getConnectionMode());
       await engine.storage.saveSetting('supabase_config', { url: cleanUrl, publishableKey: cleanKey });
       if (engineRef.current !== engine) return;
       await bindSupabaseAuthListener(engine);
@@ -679,6 +794,22 @@ export function App() {
         ref={canvasHostRef}
         className="fanya-canvas-host"
         aria-label="Viewport 3D em tempo real da Fanya Engine"
+        onPointerDown={(e) => {
+          if (hud.mode === 'studio' && studioViewMode === 'inspect') {
+            studioPickDownRef.current = { x: e.clientX, y: e.clientY };
+          }
+        }}
+        onPointerUp={(e) => {
+          const down = studioPickDownRef.current;
+          studioPickDownRef.current = null;
+          if (!down || hud.mode !== 'studio' || studioViewMode !== 'inspect') return;
+          if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const ndcX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+          const ndcY = -((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+          const part = engineRef.current?.pickStudioPart(ndcX, ndcY) ?? null;
+          setStudioSelectedPart(part);
+        }}
       />
 
       {/* Non-interactive 3D Floating Combat Callouts (damage, crits, elemental reactions) */}
@@ -753,6 +884,14 @@ export function App() {
             setAiTraceOpen(true);
           }}
           onTriggerAbility={(idx) => engineRef.current?.triggerAbilitySlot(idx)}
+          onAbilityAimStart={(abId) => {
+            engineRef.current?.sound.unlock();
+            engineRef.current?.startAbilityAim(abId);
+          }}
+          onAbilityAimMove={(ndcX, ndcY) => engineRef.current?.updateAbilityAim(ndcX, ndcY)}
+          onAbilityAimRelease={() => engineRef.current?.releaseAbilityAim()}
+          onAbilityAimCancel={() => engineRef.current?.cancelAbilityAim()}
+          onZoomCamera={(delta) => engineRef.current?.zoomCamera(delta)}
           onTriggerCraft={() => engineRef.current?.triggerCraft()}
           onTriggerDash={() => engineRef.current?.triggerDashSpecial()}
           onToggleMount={() => engineRef.current?.toggleMountNearby()}
@@ -779,18 +918,59 @@ export function App() {
         </GameplayHud>
       )}
 
-      {/* Studio 3D Turntable Editor Panel */}
+      {/* Studio 3D V2 Turntable & Arena Panel */}
       {hud.mode === 'studio' && (
         <StudioPanel
           blueprints={blueprints}
           selectedBlueprintId={hud.studioBlueprintId}
+          viewMode={studioViewMode}
+          tPose={studioTPose}
+          selectedPart={studioSelectedPart}
           lastGlbReport={lastGlbReport}
-          onSelectBlueprint={(id) => engineRef.current?.openInStudio(id)}
+          glbError={glbError}
+          rigProfiles={rigProfiles}
+          animationLibraries={animationLibraries}
+          aiBusy={hud.aiBusy}
+          onSelectBlueprint={(id) => {
+            setStudioSelectedPart(null);
+            engineRef.current?.openInStudio(id);
+          }}
+          onSetViewMode={(mode) => {
+            setStudioViewMode(mode);
+            engineRef.current?.setStudioViewMode(mode);
+          }}
+          onSetTPose={(enabled) => {
+            setStudioTPose(enabled);
+            engineRef.current?.setStudioTPose(enabled);
+          }}
+          onClearSelectedPart={() => setStudioSelectedPart(null)}
           onUpdateMaterial={(patch, scale, aura) =>
             engineRef.current?.updateStudioMaterial(patch, scale, aura)
           }
+          onForceTint={(patch) => engineRef.current?.forceTintStudioAsset(patch)}
+          onRestoreOriginalTextures={() => engineRef.current?.restoreStudioOriginalTextures()}
           onSetAnimation={(st: AnimationState) => engineRef.current?.setStudioAnimation(st)}
-          onImportGlb={(f) => void handleImportGlb(f)}
+          onEquipItem={(itemId, slot) => engineRef.current?.setStudioEquipItem(itemId, slot)}
+          onSummonMount={(bpId) => engineRef.current?.summonStudioMount(bpId)}
+          onSummonDummy={(bpId) => engineRef.current?.summonStudioDummy(bpId)}
+          onImportGlb={(f, category) => void handleImportGlb(f, category)}
+          onDismissGlbError={() => {
+            setGlbError(null);
+            engineRef.current?.clearLastGlbError();
+          }}
+          onDiagnoseGlbError={(err) => {
+            void engineRef.current?.submitAiPrompt(
+              `Diagnosticar erro GLB: ${err.fileName} — ${err.message}`,
+              undefined,
+              { blueprintId: hud.studioBlueprintId ?? undefined, selectedPart: studioSelectedPart ?? undefined },
+            );
+            pushToast({
+              id: `glb_diag_${Date.now()}`,
+              level: 'info',
+              title: 'Diagnóstico enviado para IA',
+              detail: 'Confira o resultado no Trace da IA em background.',
+            });
+          }}
           onForkAndSave={handleForkFromStudio}
           onSpawnInWorld={(id) => {
             engineRef.current?.spawnBlueprint(id, true);
@@ -799,6 +979,22 @@ export function App() {
               level: 'success',
               title: 'Invocado no mundo vivo!',
               detail: 'Volte ao modo Jogar para interagir.',
+            });
+          }}
+          onTestAbility={(abilityId) => {
+            setStudioViewMode('arena');
+            engineRef.current?.setStudioViewMode('arena');
+            engineRef.current?.previewStudioAbility(abilityId);
+          }}
+          onSaveOrForkAbility={handleSaveOrForkAbility}
+          onSubmitStudioAi={(prompt, context) => {
+            engineRef.current?.sound.unlock();
+            void engineRef.current?.submitAiPrompt(prompt, undefined, context);
+            pushToast({
+              id: `st_ai_${Date.now()}`,
+              level: 'info',
+              title: 'IA editando no Estúdio',
+              detail: prompt.slice(0, 60),
             });
           }}
           onBackToPlay={() => handleSetMode('play')}
@@ -816,6 +1012,7 @@ export function App() {
             engineRef.current?.signalBus.clearHistory();
             setSignalHistory([]);
           }}
+          onExportTelemetry={handleExportTelemetry}
           onClose={() => setTelemetryOpen(false)}
         />
       )}
@@ -826,14 +1023,16 @@ export function App() {
         blueprints={blueprints}
         onClose={() => setCatalogOpen(false)}
         onPlayWorld={handlePlayWorld}
-        onSpawn={(id) => {
-          engineRef.current?.spawnBlueprint(id, true);
-          engineRef.current?.setMode('play');
-          pushToast({
-            id: `cat_spawn_${Date.now()}`,
-            level: 'success',
-            title: 'Invocado no mundo!',
-          });
+        onSpawnBatch={(id, count) => {
+          const added = engineRef.current?.spawnBlueprintBatch(id, count) ?? 0;
+          if (added > 0) {
+            pushToast({
+              id: `cat_spawn_${Date.now()}`,
+              level: 'success',
+              title: `+${added} invocado(s) no mundo!`,
+            });
+          }
+          return added;
         }}
         onOpenStudio={(id) => handleOpenStudio(id)}
         onFork={handleForkAnyBlueprint}
@@ -868,6 +1067,7 @@ export function App() {
         supabaseUrl={supaUrl}
         supabaseKey={supaKey}
         supabaseConfigured={hud.supabaseConfigured}
+        supabaseConnectionMode={supaConnMode}
         authUser={authUser}
         onSaveSupabase={handleSaveSupabase}
         onGoogleLogin={async () => {

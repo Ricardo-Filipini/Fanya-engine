@@ -5,6 +5,7 @@ import type {
   AiJobTrace,
   AiProactiveSuggestion,
   AiTraceStep,
+  BlueprintEnvelope,
   SkillRecord,
   WorldBlueprint,
 } from '../../core/schemas';
@@ -16,7 +17,9 @@ import {
   RulesAbilityEventSubagent,
   WorldScenarioSubagent,
   detectAtmospherePreset,
+  diagnoseGlbError,
   type AttachmentContext,
+  type StudioContext,
   type SynthesizedArtifact,
 } from './Subagents';
 import { ValidatorAgent, type ValidatorTargetKind } from './ValidatorAgent';
@@ -42,6 +45,7 @@ export interface SubmitPromptOptions {
   attachments?: AttachmentContext[];
   activeWorldId?: string;
   anchorPosition?: [number, number, number];
+  studioContext?: StudioContext;
 }
 
 const MAX_VALIDATION_CYCLES = 2;
@@ -63,12 +67,71 @@ function jobId(): string {
   return `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function classifyMode(prompt: string): {
+const MODIFICATION_OR_CREATE_RE =
+  /\b(fork|forke|editar|edite|mudar|mude|alterar|altere|modificar|modifique|pinte|pintar|cor|junta|junte|combina|combine|mistura|misture|funde|kitbash|merge|novo|nova|criar|crie|create|make|build|chapeu|hat|asas|wings|chifres|horns|coroa|crown|jetpack|visor|halo|orelha|cabeca|braco|perna|maior|menor|aument|diminu|turbo|evento|event|magia|habilidade|ability|feitico|spell|quest|missao|boss|chefe)\b/;
+
+const DIRECT_REUSE_VERB_RE =
+  /\b(spawne|spawn|coloque|colocar|use|usar|invoque|invocar|chame|chamar|adicione|adicionar|traga|trazer|mostre|mostrar)\b/;
+
+const MODIFIER_ADJECTIVES = new Set([
+  'vermelho', 'vermelha', 'azul', 'dourado', 'dourada', 'ouro', 'verde', 'prata', 'prateado',
+  'preto', 'preta', 'branco', 'branca', 'ciano', 'laranja', 'roxo', 'roxa', 'rosa',
+  'fogo', 'gelo', 'eletrico', 'eletrica', 'raio', 'sombra', 'solar', 'arcano', 'agua',
+  'mini', 'pequeno', 'pequena', 'enorme', 'colossal', 'armadura',
+]);
+
+function findDirectReuseMatch(prompt: string, registry: BlueprintRegistry): BlueprintEnvelope | null {
+  const norm = normalizeText(prompt);
+  if (!DIRECT_REUSE_VERB_RE.test(norm) || MODIFICATION_OR_CREATE_RE.test(norm)) {
+    return null;
+  }
+
+  const stripped = norm
+    .replace(DIRECT_REUSE_VERB_RE, ' ')
+    .replace(/\b(um|uma|o|a|os|as|no|na|do|da|de|aqui|agora|por favor)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (stripped.length < 2) return null;
+
+  // Check exact blueprint ID first
+  const byId = registry.get(stripped);
+  if (byId && (byId.kind === 'player' || byId.kind === 'item')) {
+    return byId;
+  }
+
+  const hits = registry.search(stripped, undefined, 3).filter(
+    (bp) => bp.kind === 'player' || bp.kind === 'item',
+  );
+  const top = hits[0];
+  if (!top) return null;
+
+  // Ensure the matched blueprint already covers any color/element adjectives mentioned
+  const topHay = normalizeText(`${top.name} ${top.description} ${top.tags.join(' ')}`);
+  const tokens = stripped.split(/[^a-z0-9]+/).filter((t) => t.length >= 3);
+  for (const tok of tokens) {
+    if (MODIFIER_ADJECTIVES.has(tok) && !topHay.includes(tok)) {
+      return null;
+    }
+  }
+
+  const nameNorm = normalizeText(top.name);
+  const matchedTokens = tokens.filter((tok) => nameNorm.includes(tok) || topHay.includes(tok));
+  if (matchedTokens.length === 0) return null;
+
+  return top;
+}
+
+function classifyMode(prompt: string, studioContext?: StudioContext): {
   mode: AiJobTrace['mode'];
   needsAsset: boolean;
   needsWorld: boolean;
   needsRules: boolean;
 } {
+  if (studioContext?.blueprintId) {
+    return { mode: 'multi-agent', needsAsset: true, needsWorld: false, needsRules: false };
+  }
+
   const norm = normalizeText(prompt);
 
   if (/(melhor.*skill|evolu.*skill|cri.*skill|atualiz.*skill|rsi\b|aprend.*com)/.test(norm)) {
@@ -76,11 +139,11 @@ function classifyMode(prompt: string): {
   }
 
   const hasAsset =
-    /(cavaleiro|knight|lobo|wolf|dragao|dragon|cavalo|corcel|horse|orc|ogro|mago|mage|golem|pirata|corsario|carro|car\b|coupe|galeao|navio|barco|ship|nave|starfighter|espada|lamina|machado|alabarda|escudo|fork|forke)/.test(
+    /(cavaleiro|knight|lobo|wolf|dragao|dragon|cavalo|corcel|horse|orc|ogro|mago|mage|golem|pirata|corsario|robo|robot|mecha|mech|ninja|elfo|elfa|elf\b|arqueir|archer|demonio|demon\b|troll|esqueleto|skeleton|gigante|giant|cyberpunk|gunner|atirador|esport|sport|atleta|moto|motocicleta|tanque|tank|aviao|plane|jato|jet\b|carro|car\b|coupe|galeao|navio|barco|ship|nave|starfighter|arco|bow|rifle|pistola|gun|katana|cajado|staff|grimorio|spellbook|espada|lamina|machado|alabarda|escudo|fork|forke|junta|junte|combina|combine|mistura|misture|funde|kitbash|merge|chapeu|asas|chifres|orelha|cabeca|bracos|glb)/.test(
       norm,
     );
   const hasRules =
-    /(magia|habilidade|ability|feitico|spell|cura|heal|evento|event|chefe|boss|quest|missao|invasao)/.test(
+    /(magia|habilidade|ability|feitico|spell|cura|heal|evento|event|chefe|boss|quest|missao|invasao|meteoro|meteor|laser|feixe|beam|cone|leque|varredura|dash|investida)/.test(
       norm,
     ) ||
     (/(tempestade|tormenta)/.test(norm) && /(evento|event|crie|criar|create|iniciar|start)/.test(norm));
@@ -118,6 +181,21 @@ function cloneTrace(trace: AiJobTrace): AiJobTrace {
     usedOkf: [...trace.usedOkf],
     steps: trace.steps.map((s) => ({ ...s })),
   };
+}
+
+function normalizeSubmitArgs(
+  optionsOrAttachments?: SubmitPromptOptions | AttachmentContext[],
+  studioContext?: StudioContext,
+): SubmitPromptOptions {
+  if (Array.isArray(optionsOrAttachments)) {
+    return { attachments: optionsOrAttachments, studioContext };
+  }
+  if (!optionsOrAttachments) {
+    return studioContext ? { studioContext } : {};
+  }
+  return studioContext
+    ? { ...optionsOrAttachments, studioContext: optionsOrAttachments.studioContext ?? studioContext }
+    : optionsOrAttachments;
 }
 
 export class OrchestratorAgent {
@@ -169,12 +247,17 @@ export class OrchestratorAgent {
     this.emitJob(trace);
   }
 
-  submitPrompt(prompt: string, options?: SubmitPromptOptions): Promise<AiJobTrace> {
+  submitPrompt(
+    prompt: string,
+    optionsOrAttachments?: SubmitPromptOptions | AttachmentContext[],
+    studioContext?: StudioContext,
+  ): Promise<AiJobTrace> {
     const cleanPrompt = prompt.trim();
+    const resolvedOptions = normalizeSubmitArgs(optionsOrAttachments, studioContext);
     const run = async (): Promise<AiJobTrace> => {
       this.activeCount++;
       try {
-        return await this.executePrompt(cleanPrompt, options);
+        return await this.executePrompt(cleanPrompt, resolvedOptions);
       } finally {
         this.activeCount--;
       }
@@ -188,13 +271,30 @@ export class OrchestratorAgent {
     return next;
   }
 
-  private async executePrompt(prompt: string, options?: SubmitPromptOptions): Promise<AiJobTrace> {
-    const classification = classifyMode(prompt);
+  private async executePrompt(prompt: string, options: SubmitPromptOptions): Promise<AiJobTrace> {
+    const norm = normalizeText(prompt);
+    const isGlbDiagnostic = /diagnosticar erro glb|diagnose glb|erro glb/.test(norm);
+    const directReuse =
+      !isGlbDiagnostic && !options.studioContext?.blueprintId
+        ? findDirectReuseMatch(prompt, this.registry)
+        : null;
+
+    const classification = directReuse
+      ? { mode: 'fast-path' as const, needsAsset: false, needsWorld: false, needsRules: false }
+      : isGlbDiagnostic
+        ? { mode: 'fast-path' as const, needsAsset: false, needsWorld: false, needsRules: false }
+        : classifyMode(prompt, options.studioContext);
+
     const trace: AiJobTrace = {
       id: jobId(),
       prompt,
       mode: classification.mode,
-      provider: this.openRouter.isConfigured() ? 'openrouter' : 'local-synthesizer',
+      provider:
+        directReuse || isGlbDiagnostic
+          ? 'local-synthesizer'
+          : this.openRouter.isConfigured()
+            ? 'openrouter'
+            : 'local-synthesizer',
       status: 'queued',
       usedSkills: [],
       usedOkf: [],
@@ -214,12 +314,79 @@ export class OrchestratorAgent {
       return cloneTrace(trace);
     }
 
+    // GLB Diagnostic Fast-Path (Studio "Diagnosticar com IA" button)
+    if (isGlbDiagnostic) {
+      const tDiag = performance.now();
+      const diagnosis = diagnoseGlbError(prompt);
+      trace.resultSummary = diagnosis;
+      trace.status = 'completed';
+      trace.finishedAt = Date.now();
+      this.pushStep(trace, {
+        agent: 'Orchestrator',
+        status: 'ok',
+        summary: 'Diagnóstico GLB concluído com recomendações acionáveis.',
+        durationMs: Math.round(performance.now() - tDiag),
+        detail: diagnosis,
+      });
+      this.harness.recordJobTrace(trace);
+      return cloneTrace(trace);
+    }
+
+    // Fast-Path Direct Reuse: skip LLM & Validator when reusing an already-validated catalog blueprint!
+    if (directReuse && (directReuse.kind === 'player' || directReuse.kind === 'item')) {
+      const tStart = performance.now();
+      const [ax, ay, az] = options.anchorPosition ?? [0, 3, 2];
+      const reuseArtifact: SynthesizedArtifact = {
+        kind: directReuse.kind,
+        envelope: structuredClone(directReuse),
+        spawnPosition: [ax + 2.5, ay, az - 1.5],
+        forkedFromId: directReuse.id,
+        summary: `Fast-Path: reutilizado blueprint validado "${directReuse.name}" (${directReuse.id}).`,
+      };
+      trace.forkedFromId = directReuse.id;
+      trace.status = 'applying';
+      this.pushStep(trace, {
+        agent: 'CatalogSearch',
+        status: 'ok',
+        summary: `Fast-Path Direct Reuse: "${directReuse.name}" (${directReuse.id}) — LLM e Validador ignorados.`,
+        durationMs: Math.round(performance.now() - tStart),
+      });
+
+      const applyRes = this.onApplyArtifact
+        ? await this.onApplyArtifact([reuseArtifact], cloneTrace(trace))
+        : { snapshotId: `fast_${trace.id}`, entityIds: [directReuse.id] };
+
+      trace.snapshotId = applyRes.snapshotId;
+      trace.resultSummary = reuseArtifact.summary;
+      trace.status = 'completed';
+      trace.finishedAt = Date.now();
+
+      this.pushStep(trace, {
+        agent: 'HotReload',
+        status: 'ok',
+        summary: `Spawn direto concluído em ${Math.round(performance.now() - tStart)}ms.`,
+        durationMs: Math.round(performance.now() - tStart),
+      });
+
+      this.signalBus.emit('hotReloadApplied', {
+        jobId: trace.id,
+        label: directReuse.name,
+        kind: directReuse.kind,
+        snapshotId: applyRes.snapshotId,
+        entityIds: applyRes.entityIds,
+      });
+
+      this.harness.recordJobTrace(trace);
+      return cloneTrace(trace);
+    }
+
     if (classification.mode === 'rsi') {
       const skill = await this.evolveSkillInternal(prompt, undefined, trace);
       trace.resultSummary = skill
         ? `Skill "${skill.name}" evoluída para v${skill.version} (RSI).`
         : 'Não foi possível validar a evolução RSI.';
       trace.finishedAt = Date.now();
+      this.harness.recordJobTrace(trace);
       this.emitJob(trace);
       return cloneTrace(trace);
     }
@@ -251,12 +418,13 @@ export class OrchestratorAgent {
       // Step 2: Catalog-First Search
       const tSearch = performance.now();
       const catalogHits = this.registry.search(prompt, undefined, 6);
-      trace.forkedFromId = catalogHits[0]?.id ?? null;
+      trace.forkedFromId = options.studioContext?.blueprintId ?? catalogHits[0]?.id ?? null;
       this.pushStep(trace, {
         agent: 'CatalogSearch',
         status: 'ok',
-        summary:
-          catalogHits.length > 0
+        summary: options.studioContext?.blueprintId
+          ? `Studio Edit: alvo "${options.studioContext.blueprintId}"${options.studioContext.selectedPart ? ` (parte: ${options.studioContext.selectedPart})` : ''}.`
+          : catalogHits.length > 0
             ? `Catalog-First: ${catalogHits.length} blueprint(s) compatíveis (top: ${catalogHits[0].name}).`
             : 'Catalog-First: nenhum match direto; síntese declarativa habilitada.',
         durationMs: Math.round(performance.now() - tSearch),
@@ -282,10 +450,11 @@ export class OrchestratorAgent {
           registry: this.registry,
           skills: contextPack.skills,
           okf: contextPack.okf,
-          attachments: options?.attachments,
-          activeWorldId: options?.activeWorldId,
+          attachments: options.attachments,
+          activeWorldId: options.activeWorldId,
           retryFeedback: retryFeedback.length > 0 ? retryFeedback : undefined,
-          anchorPosition: options?.anchorPosition,
+          anchorPosition: options.anchorPosition,
+          studioContext: options.studioContext,
         };
 
         if (classification.needsAsset) {
@@ -382,6 +551,7 @@ export class OrchestratorAgent {
             summary: trace.error,
             durationMs: 1,
           });
+          this.harness.recordJobTrace(trace);
           return cloneTrace(trace);
         }
 
@@ -454,6 +624,7 @@ export class OrchestratorAgent {
         trace.status = 'rolled_back';
         trace.error = `Rejeitado pelo Validador Independente após ${MAX_VALIDATION_CYCLES} ciclos (${lastScore.toFixed(1)}/5).`;
         trace.finishedAt = Date.now();
+        this.harness.recordJobTrace(trace);
         this.emitJob(trace);
         this.signalBus.emit('toast', {
           id: trace.id,
@@ -520,14 +691,15 @@ export class OrchestratorAgent {
         entityIds: applyRes.entityIds,
       });
 
-      // Emit a proactive follow-up suggestion when appropriate
-      this.generateProactiveSuggestion(options?.activeWorldId);
+      this.harness.recordJobTrace(trace);
+      this.generateProactiveSuggestion(options.activeWorldId);
 
       return cloneTrace(trace);
     } catch (err) {
       trace.status = 'failed';
       trace.error = err instanceof Error ? err.message : 'Erro inesperado na orquestração.';
       trace.finishedAt = Date.now();
+      this.harness.recordJobTrace(trace);
       this.emitJob(trace);
       return cloneTrace(trace);
     }
@@ -555,6 +727,7 @@ export class OrchestratorAgent {
       ? `Skill "${saved.name}" v${saved.version} validada e salva (RSI).`
       : 'Evolução de skill rejeitada pelo Validador.';
     trace.finishedAt = Date.now();
+    this.harness.recordJobTrace(trace);
     this.emitJob(trace);
     return saved;
   }
@@ -640,6 +813,18 @@ export class OrchestratorAgent {
 
     const candidates: Array<{ refId: string; label: string; prompt: string; reason: string }> = [
       {
+        refId: 'pl_giant_robot',
+        label: 'Robô Gigante Titã',
+        prompt: 'crie um robô gigante com laser',
+        reason: 'O Robô Gigante Titã está pronto no catálogo para teste de escala e MOBA aim.',
+      },
+      {
+        refId: 'pl_shadow_ninja',
+        label: 'Ninja das Sombras CC0',
+        prompt: 'coloque o ninja das sombras',
+        reason: 'Personagem CC0 com animações KayKit e katana disponível para reuso instantâneo.',
+      },
+      {
         refId: 'pl_frost_wolf',
         label: 'Lobo de Gelo Montável',
         prompt: 'crie um lobo de gelo gigante montável',
@@ -652,28 +837,16 @@ export class OrchestratorAgent {
         reason: 'Um fork elemental do Dragão Alado adiciona verticalidade aérea imediata.',
       },
       {
-        refId: 'veh_turbo_car',
-        label: 'Coupé Turbo Vermelho',
-        prompt: 'crie um carro vermelho turbo',
-        reason: 'Um veículo rápido fora do catálogo permite explorar o terreno em segundos.',
-      },
-      {
-        refId: 'veh_galleon',
-        label: 'Galeão das Marés',
-        prompt: 'crie um galeão azul das marés',
-        reason: 'Desbloqueie batalhas navais com combos de Água + Raio.',
+        refId: 'veh_cyber_moto',
+        label: 'Moto Turbo Cyber',
+        prompt: 'crie uma moto vermelha turbo',
+        reason: 'Veículo ágil para explorar o mapa em alta velocidade.',
       },
       {
         refId: 'veh_starfighter',
         label: 'Caça Estelar Fanya-X',
         prompt: 'crie uma nave estelar ciano',
         reason: 'Permite decolar direto para a órbita e testar gravidade zero.',
-      },
-      {
-        refId: 'pl_orc_boss',
-        label: 'Evento de Chefe Orc',
-        prompt: 'forke o orc com armadura dourada e um evento de chefe por 2 minutos',
-        reason: 'Um desafio temporizado aumenta o ritmo e dropa recompensa rúnica.',
       },
     ];
 

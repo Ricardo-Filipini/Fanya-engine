@@ -8,12 +8,15 @@ import {
   ScenarioBlueprintSchema,
   SkillRecordSchema,
   type AbilityBlueprint,
+  type AimShape,
   type AtmospherePreset,
   type AtmosphereState,
   type BlueprintEnvelope,
   type ElementType,
   type EventBlueprint,
+  type ModularAccessory,
   type OkfNodeRecord,
+  type PartScales,
   type PbrMaterialSpec,
   type PlayerBlueprint,
   type ScenarioBlueprint,
@@ -27,6 +30,11 @@ export interface AttachmentContext {
   textContent?: string;
   imageDataUrl?: string;
   url?: string;
+}
+
+export interface StudioContext {
+  blueprintId?: string;
+  selectedPart?: string;
 }
 
 export interface SynthesizedArtifact {
@@ -47,6 +55,7 @@ export interface SubagentContext {
   activeWorldId?: string;
   retryFeedback?: string[];
   anchorPosition?: [number, number, number];
+  studioContext?: StudioContext;
 }
 
 function normalizeText(value: string): string {
@@ -66,6 +75,21 @@ function capitalize(word: string): string {
 
 function clamp(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
+}
+
+function blendHex(hexA: string, hexB: string): string {
+  const parse = (h: string): [number, number, number] => {
+    const clean = h.replace('#', '');
+    const full = clean.length === 3
+      ? `${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`
+      : clean.padEnd(6, '8').slice(0, 6);
+    const n = Number.parseInt(full, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  };
+  const [r1, g1, b1] = parse(hexA);
+  const [r2, g2, b2] = parse(hexB);
+  const toHex = (c: number) => Math.round(clamp(c, 0, 255)).toString(16).padStart(2, '0');
+  return `#${toHex((r1 + r2) / 2)}${toHex((g1 + g2) / 2)}${toHex((b1 + b2) / 2)}`;
 }
 
 const FORBIDDEN_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -152,6 +176,45 @@ function buildNewEnvelope(
   };
 }
 
+/** Actionable GLB import diagnostic helper used by Studio's "Diagnosticar com IA" button. */
+export function diagnoseGlbError(prompt: string): string {
+  const norm = normalizeText(prompt);
+  const findings: string[] = [];
+
+  if (/(draco|khr_draco)/.test(norm)) {
+    findings.push('Compressão Draco detectada: confirme que os decoders em `/draco/` estão acessíveis e servidos com MIME `application/wasm`.');
+  }
+  if (/(ktx2|basis|webp|texture)/.test(norm)) {
+    findings.push('Textura comprimida ou ausente: exporte em `.GLB` com texturas PNG/JPEG embutidas (máx. 1024px para mobile).');
+  }
+  if (/(magic|header|assinatura|gltf|corrupt|invalid)/.test(norm)) {
+    findings.push('Cabeçalho binário inválido: garanta um arquivo `.GLB` binário (4 bytes iniciais `glTF`), não `.gltf` separado com `.bin` externo.');
+  }
+  if (/(25|size|tamanho|grande|mb|limit|payload)/.test(norm)) {
+    findings.push('Limite de tamanho excedido (máx. 25 MB): reduza triângulos/texturas com Blender Decimate ou `gltf-transform optimize`.');
+  }
+  if (/(cors|404|fetch|network|failed to load)/.test(norm)) {
+    findings.push('Erro de rede/CORS: verifique se a URL usa HTTPS com cabeçalho CORS liberado ou faça upload direto no bucket `glb-models`.');
+  }
+  if (/(skeleton|bone|skin|retarget|rig|osso|t-pose|tpose)/.test(norm)) {
+    findings.push('Rig/Esqueleto incompatível: nomeie ossos segundo o padrão Mixamo/KayKit (`Hips`, `Spine`, `Head`, `RightHand`, `LeftHand`) e aplique escala (Ctrl+A) antes de exportar.');
+  }
+  if (/(anim|clip|mixer|track)/.test(norm)) {
+    findings.push('Animações ausentes ou com nomes diferentes: inclua clips base (`Idle`, `Walk`, `Run`, `Attack`) ou vincule à biblioteca compartilhada `rig_humanoid_kaykit_anims.glb`.');
+  }
+  if (/(nan|scale|bounding|gigante|minuscul|piso|ground)/.test(norm)) {
+    findings.push('Escala ou pivô incorreto: centralize o personagem na origem com os pés em `Y = 0` e altura aproximada de `1.8m` olhando para `+Z`.');
+  }
+
+  if (findings.length === 0) {
+    findings.push(
+      'Checklist geral GLB: 1) Exporte binário `.GLB` único (<= 25 MB) com texturas embutidas; 2) Aplique Scale/Rotation no Blender (pés em Y=0, frente +Z); 3) Prefira rig humanoide KayKit/Mixamo para retarget automático de animações; 4) Use <= 50k triângulos para manter 60 FPS no mobile.',
+    );
+  }
+
+  return `Diagnóstico GLB:\n- ${findings.join('\n- ')}`;
+}
+
 interface ColorEntry {
   terms: string[];
   label: string;
@@ -196,11 +259,22 @@ interface ElementEntry {
 const ELEMENT_LEXICON: ElementEntry[] = [
   { element: 'ice', terms: ['gelo', 'gelado', 'gelada', 'glacial', 'frost', 'ice', 'crio', 'cryo', 'neve', 'snow'], label: 'de Gelo', albedo: '#bfe8ff', secondary: '#1a3b5c', accent: '#38bdf8', emissive: '#38bdf8', emissiveIntensity: 1.6, abilityId: 'ab_frost_nova', atmosphere: 'frost_dawn' },
   { element: 'lightning', terms: ['eletric', 'raio', 'relampag', 'trovao', 'tempest', 'storm', 'lightning', 'thunder', 'plasma', 'volt'], label: 'Elétrico', albedo: '#38bdf8', secondary: '#0c2340', accent: '#7dd3fc', emissive: '#22d3ee', emissiveIntensity: 2.3, abilityId: 'ab_storm_bolt', atmosphere: 'electric_storm' },
-  { element: 'fire', terms: ['fogo', 'igneo', 'chama', 'flame', 'fire', 'lava', 'vulc', 'infernal', 'brasa', 'magma'], label: 'de Fogo', albedo: '#c2410c', secondary: '#2b1410', accent: '#fb923c', emissive: '#f97316', emissiveIntensity: 2.0, abilityId: 'ab_dragon_breath', atmosphere: 'volcanic_dusk' },
+  { element: 'fire', terms: ['fogo', 'igneo', 'chama', 'flame', 'fire', 'lava', 'vulc', 'infernal', 'brasa', 'magma', 'meteoro'], label: 'de Fogo', albedo: '#c2410c', secondary: '#2b1410', accent: '#fb923c', emissive: '#f97316', emissiveIntensity: 2.0, abilityId: 'ab_dragon_breath', atmosphere: 'volcanic_dusk' },
   { element: 'water', terms: ['agua', 'water', 'mare', 'oceano', 'aqua', 'hydro', 'tsunami', 'maritimo'], label: 'das Marés', albedo: '#0284c7', secondary: '#0c4a6e', accent: '#7dd3fc', emissive: '#0ea5e9', emissiveIntensity: 1.3, abilityId: 'ab_water_wave', atmosphere: 'electric_storm' },
-  { element: 'shadow', terms: ['sombra', 'shadow', 'trevas', 'abissal', 'void', 'necro', 'escuridao', 'noturn'], label: 'das Sombras', albedo: '#312e81', secondary: '#09090b', accent: '#a855f7', emissive: '#7c3aed', emissiveIntensity: 1.7, abilityId: 'ab_storm_bolt', atmosphere: 'starry_night' },
+  { element: 'shadow', terms: ['sombra', 'shadow', 'trevas', 'abissal', 'void', 'necro', 'escuridao', 'noturn'], label: 'das Sombras', albedo: '#312e81', secondary: '#09090b', accent: '#a855f7', emissive: '#7c3aed', emissiveIntensity: 1.7, abilityId: 'ab_cone_cleave', atmosphere: 'starry_night' },
   { element: 'solar', terms: ['solar', 'luz', 'light', 'sagrado', 'celestial', 'aurora', 'radiante'], label: 'Solar', albedo: '#f59e0b', secondary: '#451a03', accent: '#fef08a', emissive: '#fbbf24', emissiveIntensity: 1.8, abilityId: 'ab_solar_slash', atmosphere: 'golden_sunset' },
   { element: 'arcane', terms: ['arcano', 'arcane', 'runic', 'mistic', 'mystic', 'cosmic', 'estelar', 'magico'], label: 'Arcano', albedo: '#6366f1', secondary: '#1e1b4b', accent: '#38bdf8', emissive: '#818cf8', emissiveIntensity: 2.0, abilityId: 'ab_plasma_lance', atmosphere: 'deep_space' },
+];
+
+const ACCESSORY_LEXICON: Array<{ accessory: ModularAccessory; regex: RegExp; label: string }> = [
+  { accessory: 'hat', regex: /\b(chapeu|hat|gorro|elmo)\b/, label: 'chapéu' },
+  { accessory: 'ears', regex: /\b(orelha|orelhas|ear|ears)\b/, label: 'orelhas' },
+  { accessory: 'horns', regex: /\b(chifre|chifres|horn|horns)\b/, label: 'chifres' },
+  { accessory: 'wings', regex: /\b(asa|asas|wing|wings)\b/, label: 'asas' },
+  { accessory: 'jetpack', regex: /\b(jetpack|propulsor|foguete)\b/, label: 'jetpack' },
+  { accessory: 'halo', regex: /\b(halo|aureola)\b/, label: 'halo' },
+  { accessory: 'visor', regex: /\b(visor|oculos|goggles)\b/, label: 'visor' },
+  { accessory: 'crown', regex: /\b(coroa|crown|tiara)\b/, label: 'coroa' },
 ];
 
 function detectColor(normText: string): ColorEntry | null {
@@ -221,12 +295,22 @@ function detectElement(normText: string): ElementEntry | null {
   return null;
 }
 
+function detectAccessories(normText: string): ModularAccessory[] {
+  const out: ModularAccessory[] = [];
+  for (const entry of ACCESSORY_LEXICON) {
+    if (entry.regex.test(normText)) {
+      out.push(entry.accessory);
+    }
+  }
+  return out;
+}
+
 function detectScaleModifier(normText: string): { multiplier: number; label: string } | null {
   if (/(colossal|titanico|gigantesco|titan\b)/.test(normText)) {
-    return { multiplier: 1.95, label: 'Colossal' };
+    return { multiplier: 2.35, label: 'Colossal' };
   }
   if (/(gigante|giant|enorme|huge|massive)/.test(normText)) {
-    return { multiplier: 1.65, label: 'Gigante' };
+    return { multiplier: 1.85, label: 'Gigante' };
   }
   if (/(anciao|elder|alfa|alpha|supremo|lendario)/.test(normText)) {
     return { multiplier: 1.45, label: 'Alfa' };
@@ -343,7 +427,8 @@ function applyMaterialPatch(
 export function detectAtmospherePreset(normPrompt: string): AtmospherePreset | null {
   if (/(por do sol|poente|entardecer|sunset|golden hour|dusk dourado)/.test(normPrompt)) return 'golden_sunset';
   if (
-    /(tempestade|tormenta|trovoada|chuva|storm|thunder)/.test(normPrompt) ||
+    /(tempestade|tormenta|trovoada|storm|thunder)/.test(normPrompt) ||
+    (/\bchuva\b/.test(normPrompt) && !/chuva\s+(?:de\s+)?meteor/.test(normPrompt)) ||
     (/(eletric|relampag)/.test(normPrompt) && /(ceu|clima|tempo|sky|weather|atmosfera|atmosphere|noite|mar)/.test(normPrompt))
   ) {
     return 'electric_storm';
@@ -363,10 +448,13 @@ function buildContextPrompt(ctx: SubagentContext): string {
     .filter((a) => a.textContent)
     .map((a) => `Anexo ${a.name}: ${a.textContent!.slice(0, 800)}`)
     .join('\n');
+  const studio = ctx.studioContext?.blueprintId
+    ? `CONTEXTO DE STUDIO: blueprintId=${ctx.studioContext.blueprintId}${ctx.studioContext.selectedPart ? `, selectedPart=${ctx.studioContext.selectedPart}` : ''}`
+    : '';
   const retry = ctx.retryFeedback?.length
     ? `\nCORREÇÕES OBRIGATÓRIAS DO VALIDADOR:\n- ${ctx.retryFeedback.join('\n- ')}`
     : '';
-  return [skillText, okfText, attText, retry].filter(Boolean).join('\n\n');
+  return [skillText, okfText, attText, studio, retry].filter(Boolean).join('\n\n');
 }
 
 function offsetPos(base: [number, number, number] | undefined, dx: number, dy: number, dz: number): [number, number, number] {
@@ -376,6 +464,60 @@ function offsetPos(base: [number, number, number] | undefined, dx: number, dy: n
     clamp(Math.round((y + dy) * 10) / 10, -20, 180),
     clamp(Math.round((z + dz) * 10) / 10, -250, 250),
   ];
+}
+
+function lookupPlayerBlueprintForTerm(
+  term: string,
+  registry: BlueprintRegistry,
+): BlueprintEnvelope | null {
+  const norm = normalizeText(term);
+  const directMap: Array<{ regex: RegExp; id: string }> = [
+    { regex: /(robo|robot|androide|cyborg)/, id: 'pl_giant_robot' },
+    { regex: /(mech|mecha)/, id: 'pl_giant_robot' },
+    { regex: /(dragao|dragon|wyvern|drake)/, id: 'pl_dragon_elder' },
+    { regex: /(ninja|shinobi|ladino|rogue)/, id: 'pl_shadow_ninja' },
+    { regex: /(elfo|elfa|elf|arqueir|archer)/, id: 'pl_elf_archer' },
+    { regex: /(demonio|demon|diabo)/, id: 'pl_abyss_demon' },
+    { regex: /(troll|bruto)/, id: 'pl_troll_brute' },
+    { regex: /(esqueleto|skeleton)/, id: 'pl_skeleton_warrior' },
+    { regex: /(cyberpunk|gunner|atirador)/, id: 'pl_cyber_gunner' },
+    { regex: /(orc|ogro|ogre)/, id: 'pl_orc_warrior' },
+    { regex: /(mago|mage|feiticeiro|wizard)/, id: 'pl_arcane_mage' },
+    { regex: /(golem|colosso)/, id: 'pl_obsidian_golem' },
+    { regex: /(lobo|wolf)/, id: 'pl_frost_wolf' },
+    { regex: /(cavalo|corcel|horse)/, id: 'pl_warhorse' },
+    { regex: /(humano|human|cavaleiro|knight|guerreiro|heroi)/, id: 'pl_knight_solar' },
+    { regex: /(pirata|corsario)/, id: 'pl_pirate_raider' },
+  ];
+
+  for (const entry of directMap) {
+    if (entry.regex.test(norm)) {
+      const env = registry.get(entry.id);
+      if (env && env.kind === 'player') return env;
+    }
+  }
+
+  return registry.search(term, 'player', 1)[0] ?? null;
+}
+
+function resolveRequestedArchetype(normText: string): PlayerBlueprint['archetype'] | null {
+  if (/(troll)/.test(normText)) return 'troll';
+  if (/(robo|robot)/.test(normText)) return 'robot';
+  if (/(mech|mecha)/.test(normText)) return 'mech';
+  if (/(ninja|shinobi)/.test(normText)) return 'ninja';
+  if (/(elfo|elfa|elf\b)/.test(normText)) return 'elf';
+  if (/(arqueir|archer)/.test(normText)) return 'archer';
+  if (/(demonio|demon\b)/.test(normText)) return 'demon';
+  if (/(esqueleto|skeleton)/.test(normText)) return 'skeleton';
+  if (/(cyberpunk)/.test(normText)) return 'cyberpunk';
+  if (/(esport|sport|atleta)/.test(normText)) return 'sport';
+  if (/(gigante|giant)/.test(normText)) return 'giant';
+  if (/(dragao|dragon)/.test(normText)) return 'dragon';
+  if (/(golem)/.test(normText)) return 'golem';
+  if (/(mago|mage)/.test(normText)) return 'mage';
+  if (/(cavaleiro|knight)/.test(normText)) return 'knight';
+  if (/(orc)/.test(normText)) return 'orc';
+  return null;
 }
 
 export class AssetVisualSubagent {
@@ -401,13 +543,16 @@ export class AssetVisualSubagent {
     imageDataUrl?: string,
   ): Promise<SynthesizedArtifact[]> {
     const catalogSummary = ctx.registry
-      .search(ctx.prompt, undefined, 6)
+      .search(ctx.prompt, undefined, 8)
       .map((bp) => `- ${bp.id} (${bp.kind}): ${bp.name} [${bp.tags.join(',')}]`)
       .join('\n');
 
     const system = [
-      'Você é o AssetVisualSubagent da Fanya Engine 3D (contexto isolado).',
-      'Regra Catalog-First: prefira FORK de blueprints existentes retornando parentId.',
+      'Você é o AssetVisualSubagent da Fanya Engine 3D V2 (contexto isolado).',
+      'Regra Catalog-First: prefira FORK ou KITBASH de blueprints existentes retornando forkedFromId.',
+      'Archetypes de Player suportados: knight, mage, ranger, orc, boss_orc, dragon, horse, wolf, golem, pirate, pilot, drone, robot, mech, ninja, elf, archer, demon, troll, giant, cyberpunk, sport, skeleton, custom.',
+      'Veículos suportados (vehicleClass): car, ship, spaceship, motorcycle, tank, plane, mech. Armas (weaponCategory): melee, bow, gun, staff, shield, hat, armor.',
+      'Campos opcionais V2 de Player: glbUrl, rigId, partScales {head, ears, torso, arms, legs}, modularAccessories (hat|ears|horns|wings|jetpack|halo|visor|crown).',
       'Retorne APENAS JSON: {"artifacts": [{"kind": "player"|"item", "forkedFromId": string|null, "summary": string, "payload": PlayerBlueprint|ItemBlueprint}]}.',
       'Limites: player.scale em [0.4,6], item.scale em [0.1,25], emissiveIntensity<=4.0.',
       buildContextPrompt(ctx),
@@ -422,7 +567,7 @@ export class AssetVisualSubagent {
         payload?: Record<string, unknown>;
       }>;
     }>(imageDataUrl ? 'vision' : 'fast', system, user, imageDataUrl, {
-      bypassCache: Boolean(ctx.retryFeedback?.length),
+      bypassCache: Boolean(ctx.retryFeedback?.length || ctx.studioContext?.blueprintId),
     });
 
     if (!Array.isArray(res.artifacts)) return [];
@@ -434,7 +579,8 @@ export class AssetVisualSubagent {
       const parsed = schema.safeParse(raw.payload);
       if (!parsed.success) continue;
       const payload = parsed.data as Record<string, unknown> & { id: string; name: string };
-      const source = raw.forkedFromId ? ctx.registry.get(raw.forkedFromId) : undefined;
+      const sourceId = raw.forkedFromId ?? ctx.studioContext?.blueprintId;
+      const source = sourceId ? ctx.registry.get(sourceId) : undefined;
       const env = source
         ? buildForkEnvelope(source, {
             id: payload.id,
@@ -455,13 +601,319 @@ export class AssetVisualSubagent {
     return out;
   }
 
+  private tryStudioContextualEdit(
+    ctx: SubagentContext,
+    attInfo: ReturnType<typeof extractAttachmentNotes>,
+  ): SynthesizedArtifact[] | null {
+    const targetId = ctx.studioContext?.blueprintId;
+    if (!targetId) return null;
+
+    const sourceEnv = ctx.registry.get(targetId);
+    if (!sourceEnv || (sourceEnv.kind !== 'player' && sourceEnv.kind !== 'item')) return null;
+
+    const norm = normalizeText(ctx.prompt);
+    const selectedPart = normalizeText(ctx.studioContext?.selectedPart ?? '');
+    const color = detectColor(norm);
+    const element = detectElement(norm);
+    const isBigger = /(maior|maiores|aument|grande|gigante|expand|grow|bigger|larger)/.test(norm);
+    const isSmaller = /(menor|menores|diminu|reduz|pequen|shrink|smaller)/.test(norm);
+    const isRemove = /(remov|tir|retir|sem\s+|remove|delete)/.test(norm);
+    const changeNotes: string[] = [];
+
+    if (sourceEnv.kind === 'player') {
+      const base = ctx.registry.getPlayer(sourceEnv.id);
+      if (!base) return null;
+
+      const partScales: PartScales = {
+        head: base.partScales?.head ?? 1,
+        ears: base.partScales?.ears ?? 1,
+        torso: base.partScales?.torso ?? 1,
+        arms: base.partScales?.arms ?? 1,
+        legs: base.partScales?.legs ?? 1,
+      };
+      let partChanged = false;
+      const bump = isBigger ? 1.38 : isSmaller ? 0.72 : 1.0;
+
+      const applyPartScale = (part: keyof PartScales, label: string, min: number, max: number) => {
+        if (bump !== 1.0) {
+          partScales[part] = Math.round(clamp(partScales[part] * bump, min, max) * 100) / 100;
+          partChanged = true;
+          changeNotes.push(`${label} ${partScales[part]}x`);
+        }
+      };
+
+      if (/(orelha|ear)/.test(norm) || (selectedPart.includes('ear') && (isBigger || isSmaller))) {
+        applyPartScale('ears', 'orelhas', 0.4, 3.0);
+      }
+      if (/(cabeca|head)/.test(norm) || (selectedPart.includes('head') && (isBigger || isSmaller))) {
+        applyPartScale('head', 'cabeça', 0.4, 2.5);
+      }
+      if (/(braco|arm)/.test(norm) || (selectedPart.includes('arm') && (isBigger || isSmaller))) {
+        applyPartScale('arms', 'braços', 0.5, 2.2);
+      }
+      if (/(perna|leg)/.test(norm) || (selectedPart.includes('leg') && (isBigger || isSmaller))) {
+        applyPartScale('legs', 'pernas', 0.5, 2.2);
+      }
+      if (/(torso|peito|tronco|chest)/.test(norm) || (selectedPart.includes('torso') && (isBigger || isSmaller))) {
+        applyPartScale('torso', 'torso', 0.5, 2.2);
+      }
+
+      const accSet = new Set<ModularAccessory>(base.modularAccessories ?? []);
+      const mentionedAcc = detectAccessories(norm);
+      for (const acc of mentionedAcc) {
+        if (isRemove) {
+          accSet.delete(acc);
+          changeNotes.push(`removido ${acc}`);
+        } else if (acc !== 'ears' || !partChanged || /(coloc|adicion|bot|cri|add)/.test(norm)) {
+          accSet.add(acc);
+          changeNotes.push(`acessório ${acc}`);
+        }
+      }
+
+      let nextScale = base.scale;
+      if (!partChanged && mentionedAcc.length === 0 && /(escala|scale|tamanho|size)/.test(norm)) {
+        nextScale = Math.round(clamp(base.scale * (isBigger ? 1.3 : isSmaller ? 0.78 : 1), 0.4, 6.0) * 100) / 100;
+        changeNotes.push(`escala ${nextScale}x`);
+      }
+
+      const nextStats = { ...base.stats };
+      if (/(dano|ataque|forca|attack|damage)/.test(norm)) {
+        nextStats.attack = Math.round(clamp(nextStats.attack * (isSmaller ? 0.8 : 1.25), 1, 300));
+        changeNotes.push(`ataque ${nextStats.attack}`);
+      }
+      if (/(veloc|speed|rapido)/.test(norm)) {
+        nextStats.speed = Math.round(clamp(nextStats.speed * (isSmaller ? 0.8 : 1.25), 1, 40) * 10) / 10;
+        changeNotes.push(`velocidade ${nextStats.speed}`);
+      }
+      if (/(vida|hp|resist)/.test(norm)) {
+        nextStats.maxHp = Math.round(clamp(nextStats.maxHp * (isSmaller ? 0.8 : 1.25), 10, 5000));
+        changeNotes.push(`HP ${nextStats.maxHp}`);
+      }
+      if (/(defesa|defense)/.test(norm)) {
+        nextStats.defense = Math.round(clamp(nextStats.defense + (isSmaller ? -3 : 6), 0, 120));
+        changeNotes.push(`defesa ${nextStats.defense}`);
+      }
+
+      const nextMat = applyMaterialPatch(base.material, color, element, /(metal|armadura|dourad|prata)/.test(norm));
+      if (color) changeNotes.push(`cor ${color.label}`);
+      if (element) changeNotes.push(`aura ${element.element}`);
+
+      const suffix = color ? ` ${color.label}` : element ? ` ${element.label}` : ' (Edit)';
+      const finalName = `${base.name.replace(/ \(Edit\)$/, '')}${suffix}`.slice(0, 78);
+
+      const env = buildForkEnvelope(sourceEnv, {
+        name: finalName,
+        description: `Edição contextual no Studio sobre ${sourceEnv.name}: ${changeNotes.join(', ') || 'ajuste visual'}.${attInfo.note}`,
+        tags: ['studio-edit', ...(Array.from(accSet)), element?.element ?? ''].filter(Boolean),
+        payloadPatch: {
+          scale: nextScale,
+          material: nextMat,
+          auraElement: element?.element ?? base.auraElement,
+          partScales: partChanged || base.partScales ? partScales : undefined,
+          modularAccessories: accSet.size > 0 || base.modularAccessories ? Array.from(accSet).slice(0, 8) : undefined,
+          canFly: accSet.has('wings') ? true : base.canFly,
+          stats: nextStats,
+        },
+        worldId: ctx.activeWorldId,
+      });
+
+      return [
+        {
+          kind: 'player',
+          envelope: env,
+          spawnPosition: offsetPos(ctx.anchorPosition, 3, 0, -2),
+          forkedFromId: sourceEnv.id,
+          summary: `Studio edit em "${sourceEnv.name}" -> "${finalName}" (${changeNotes.join(', ') || 'ajustes PBR'}).`,
+        },
+      ];
+    }
+
+    const baseItem = ctx.registry.getItem(sourceEnv.id);
+    if (!baseItem) return null;
+
+    const nextMat = applyMaterialPatch(baseItem.material, color, element, true);
+    const nextScale = /(escala|scale|maior|menor|gigante)/.test(norm)
+      ? Math.round(clamp(baseItem.scale * (isBigger ? 1.3 : isSmaller ? 0.78 : 1), 0.1, 25.0) * 100) / 100
+      : baseItem.scale;
+    const nextSpeed = /(veloc|speed|turbo|rapido)/.test(norm)
+      ? Math.round(clamp(baseItem.maxSpeed + (isSmaller ? -6 : 10), 1, 70))
+      : baseItem.maxSpeed;
+    const nextAttackBonus = /(dano|ataque|attack)/.test(norm)
+      ? clamp(baseItem.modifiers.attackBonus + (isSmaller ? -5 : 10), -50, 250)
+      : baseItem.modifiers.attackBonus;
+
+    if (color) changeNotes.push(`cor ${color.label}`);
+    if (element) changeNotes.push(`elemento ${element.element}`);
+    if (nextScale !== baseItem.scale) changeNotes.push(`escala ${nextScale}x`);
+    if (nextSpeed !== baseItem.maxSpeed) changeNotes.push(`velocidade ${nextSpeed}`);
+
+    const finalName = `${baseItem.name.replace(/ \(Edit\)$/, '')}${color ? ` ${color.label}` : ' (Edit)'}`.slice(0, 78);
+    const env = buildForkEnvelope(sourceEnv, {
+      name: finalName,
+      description: `Edição contextual no Studio sobre ${sourceEnv.name}: ${changeNotes.join(', ') || 'ajuste PBR'}.${attInfo.note}`,
+      tags: ['studio-edit', color?.label.toLowerCase() ?? '', element?.element ?? ''].filter(Boolean),
+      payloadPatch: {
+        scale: nextScale,
+        maxSpeed: nextSpeed,
+        element: element?.element ?? baseItem.element,
+        material: nextMat,
+        modifiers: {
+          ...baseItem.modifiers,
+          attackBonus: nextAttackBonus,
+          elementOverride: element?.element ?? baseItem.modifiers.elementOverride,
+        },
+      },
+      worldId: ctx.activeWorldId,
+    });
+
+    return [
+      {
+        kind: 'item',
+        envelope: env,
+        spawnPosition: offsetPos(ctx.anchorPosition, 4, 0.5, 1),
+        forkedFromId: sourceEnv.id,
+        summary: `Studio edit em "${sourceEnv.name}" -> "${finalName}" (${changeNotes.join(', ') || 'ajustes PBR'}).`,
+      },
+    ];
+  }
+
+  private tryKitbashMerge(
+    ctx: SubagentContext,
+    attInfo: ReturnType<typeof extractAttachmentNotes>,
+  ): SynthesizedArtifact[] | null {
+    const norm = normalizeText(ctx.prompt);
+    const match = norm.match(
+      /(?:junta|junte|juntando|combina|combine|combinando|mistura|misture|misturando|funde|fundir|fusao|kitbash|merge)\s+(.+?)\s+(?:com|e|with|and|\+)\s+(.+?)(?:\s+(?:para fazer|para criar|virando|gerando|fazendo|into|to make)\s+(.+))?$/,
+    );
+    if (!match) return null;
+
+    const termA = match[1].replace(/^(?:o|a|um|uma)\s+/, '').trim();
+    const termB = match[2].replace(/^(?:o|a|um|uma)\s+/, '').trim();
+    const resultHint = match[3]?.trim() ?? '';
+
+    const envA = lookupPlayerBlueprintForTerm(termA, ctx.registry);
+    const envB = lookupPlayerBlueprintForTerm(termB, ctx.registry);
+    if (!envA || !envB || envA.id === envB.id) return null;
+
+    const pA = ctx.registry.getPlayer(envA.id);
+    const pB = ctx.registry.getPlayer(envB.id);
+    if (!pA || !pB) return null;
+
+    const color = detectColor(norm);
+    const element = detectElement(norm);
+    const requestedArch = resultHint ? resolveRequestedArchetype(resultHint) : null;
+    const mergedArch: PlayerBlueprint['archetype'] =
+      requestedArch ??
+      (pA.archetype === 'robot' || pB.archetype === 'robot'
+        ? 'mech'
+        : pA.archetype === 'dragon' || pB.archetype === 'dragon'
+          ? 'dragon'
+          : pA.archetype);
+
+    const blendedMaterial: PbrMaterialSpec = applyMaterialPatch(
+      {
+        ...pA.material,
+        albedo: blendHex(pA.material.albedo, pB.material.albedo),
+        secondaryColor: blendHex(pA.material.secondaryColor, pB.material.secondaryColor),
+        accentColor: blendHex(pA.material.accentColor, pB.material.accentColor),
+        metalness: Math.round(((pA.material.metalness + pB.material.metalness) / 2) * 100) / 100,
+        roughness: Math.round(((pA.material.roughness + pB.material.roughness) / 2) * 100) / 100,
+        emissive: blendHex(pA.material.emissive, pB.material.emissive),
+        emissiveIntensity: Math.min(3.5, Math.max(pA.material.emissiveIntensity, pB.material.emissiveIntensity)),
+      },
+      color,
+      element,
+      pA.archetype === 'robot' || pB.archetype === 'robot',
+    );
+
+    const mergedAccessories = Array.from(
+      new Set<ModularAccessory>([
+        ...(pA.modularAccessories ?? []),
+        ...(pB.modularAccessories ?? []),
+        ...detectAccessories(norm),
+        ...(pB.archetype === 'dragon' && !pA.canFly ? (['wings'] as ModularAccessory[]) : []),
+        ...(pB.archetype === 'robot' ? (['visor'] as ModularAccessory[]) : []),
+      ]),
+    ).slice(0, 8);
+
+    const mergedAbilities = Array.from(new Set([...pA.abilityIds, ...pB.abilityIds])).slice(0, 8);
+    const mergedItems = Array.from(new Set([...pA.equippedItemIds, ...pB.equippedItemIds])).slice(0, 6);
+    const scaleBoost = requestedArch === 'troll' || requestedArch === 'giant' ? 1.55 : 1.1;
+    const finalScale = Math.round(clamp(Math.max(pA.scale, pB.scale, scaleBoost), 0.4, 6.0) * 100) / 100;
+
+    const cleanHintName = resultHint
+      ? resultHint
+          .replace(/^(?:um|uma|o|a)\s+/, '')
+          .split(/\s+/)
+          .map(capitalize)
+          .join(' ')
+      : '';
+    const finalName = (
+      cleanHintName
+        ? `${cleanHintName} Híbrido`
+        : `${pA.name.split(' ')[0]} + ${pB.name.split(' ')[0]}`
+    ).slice(0, 78);
+
+    const rigPreset: PlayerBlueprint['rigPreset'] =
+      mergedArch === 'robot' || mergedArch === 'mech'
+        ? 'mech_v1'
+        : pA.rigPreset === 'winged_v1' || pB.rigPreset === 'winged_v1'
+          ? 'winged_v1'
+          : pA.rigPreset;
+
+    const env = buildForkEnvelope(envA, {
+      name: finalName,
+      description: `Kitbash de ${envA.name} (${envA.id}) + ${envB.name} (${envB.id}).${attInfo.note}`,
+      tags: ['kitbash', 'hybrid', mergedArch, envB.id.slice(0, 24)],
+      payloadPatch: {
+        archetype: mergedArch,
+        rigPreset,
+        scale: finalScale,
+        mountable: pA.mountable || pB.mountable,
+        canFly: pA.canFly || pB.canFly || mergedAccessories.includes('wings'),
+        auraElement: element?.element ?? pA.auraElement ?? pB.auraElement,
+        modularAccessories: mergedAccessories.length > 0 ? mergedAccessories : undefined,
+        material: blendedMaterial,
+        stats: {
+          maxHp: Math.round(clamp(((pA.stats.maxHp + pB.stats.maxHp) / 2) * 1.15, 10, 5000)),
+          maxEnergy: Math.round(clamp(((pA.stats.maxEnergy + pB.stats.maxEnergy) / 2) * 1.1, 10, 1000)),
+          attack: Math.round(clamp(((pA.stats.attack + pB.stats.attack) / 2) * 1.15, 1, 300)),
+          defense: Math.round(clamp(((pA.stats.defense + pB.stats.defense) / 2) * 1.1, 0, 120)),
+          speed: Math.round(clamp((pA.stats.speed + pB.stats.speed) / 2, 1, 40) * 10) / 10,
+        },
+        equippedItemIds: mergedItems,
+        abilityIds: mergedAbilities,
+      },
+      worldId: ctx.activeWorldId,
+    });
+
+    return [
+      {
+        kind: 'player',
+        envelope: env,
+        spawnPosition: offsetPos(ctx.anchorPosition, 4, pA.canFly || pB.canFly ? 4 : 0, -2),
+        forkedFromId: envA.id,
+        summary: `Kitbash "${finalName}" combinando "${envA.name}" + "${envB.name}" (escala ${finalScale.toFixed(2)}x, ${mergedAbilities.length} habilidades).${attInfo.note}`,
+      },
+    ];
+  }
+
   private synthesizeLocal(
     ctx: SubagentContext,
     attInfo: ReturnType<typeof extractAttachmentNotes>,
   ): SynthesizedArtifact[] {
+    // 1. Studio contextual edit priority
+    const studioResult = this.tryStudioContextualEdit(ctx, attInfo);
+    if (studioResult) return studioResult;
+
+    // 2. Kitbash / merge two blueprints priority
+    const kitbashResult = this.tryKitbashMerge(ctx, attInfo);
+    if (kitbashResult) return kitbashResult;
+
     const norm = normalizeText(ctx.prompt);
     const globalColor = detectColor(norm);
     const globalElement = detectElement(norm);
+    const globalAccessories = detectAccessories(norm);
     const artifacts: SynthesizedArtifact[] = [];
     let spawnOffset = 0;
 
@@ -476,11 +928,16 @@ export class AssetVisualSubagent {
         clauseRegex: RegExp;
         fallbackName: string;
         archetypeOverride?: PlayerBlueprint['archetype'];
+        rigPresetOverride?: PlayerBlueprint['rigPreset'];
+        rigIdOverride?: string;
+        glbUrlOverride?: string;
         decisionArchetype?: PlayerBlueprint['decisionModel']['archetype'];
         mountable?: boolean;
         canFly?: boolean;
         equippedItems?: string[];
         extraAbilities?: string[];
+        extraAccessories?: ModularAccessory[];
+        partScalesOverride?: Partial<PartScales>;
         factionOverride?: PlayerBlueprint['faction'];
         metallicArmor?: boolean;
         exactScale?: number;
@@ -502,13 +959,13 @@ export class AssetVisualSubagent {
       const scaleFactor =
         opts.exactScale ??
         jsonScaleHint ??
-        (localScale ? localScale.multiplier : basePlayer.scale);
+        (localScale ? Math.max(basePlayer.scale, localScale.multiplier) : basePlayer.scale);
 
       const clampedScale = clamp(scaleFactor, 0.4, 6.0);
       const powerMult = clamp(clampedScale / Math.max(0.8, basePlayer.scale), 0.7, 2.5);
 
       const nameParts = [opts.fallbackName];
-      if (localColor && !opts.fallbackName.toLowerCase().includes(localColor.label.toLowerCase())) {
+      if (localColor && !normalizeText(opts.fallbackName).includes(normalizeText(localColor.label))) {
         nameParts.push(localColor.label);
       }
       if (localElement && !normalizeText(nameParts.join(' ')).includes(normalizeText(localElement.label.replace(/^de |^das /, '')))) {
@@ -532,13 +989,34 @@ export class AssetVisualSubagent {
         for (const ab of opts.extraAbilities) abilitySet.add(ab);
       }
 
+      const accSet = new Set<ModularAccessory>([
+        ...(basePlayer.modularAccessories ?? []),
+        ...(opts.extraAccessories ?? []),
+        ...globalAccessories,
+      ]);
+
+      const nextPartScales = opts.partScalesOverride
+        ? {
+            head: opts.partScalesOverride.head ?? basePlayer.partScales?.head ?? 1,
+            ears: opts.partScalesOverride.ears ?? basePlayer.partScales?.ears ?? 1,
+            torso: opts.partScalesOverride.torso ?? basePlayer.partScales?.torso ?? 1,
+            arms: opts.partScalesOverride.arms ?? basePlayer.partScales?.arms ?? 1,
+            legs: opts.partScalesOverride.legs ?? basePlayer.partScales?.legs ?? 1,
+          }
+        : basePlayer.partScales;
+
       const nextPayload: Record<string, unknown> = {
         archetype: opts.archetypeOverride ?? basePlayer.archetype,
+        rigPreset: opts.rigPresetOverride ?? basePlayer.rigPreset,
+        rigId: opts.rigIdOverride ?? basePlayer.rigId,
+        glbUrl: opts.glbUrlOverride ?? basePlayer.glbUrl,
         faction: opts.factionOverride ?? basePlayer.faction,
         scale: Math.round(clampedScale * 100) / 100,
         mountable: opts.mountable ?? basePlayer.mountable,
-        canFly: opts.canFly ?? basePlayer.canFly,
+        canFly: (opts.canFly ?? basePlayer.canFly) || accSet.has('wings'),
         auraElement: localElement?.element ?? basePlayer.auraElement,
+        modularAccessories: accSet.size > 0 ? Array.from(accSet).slice(0, 8) : undefined,
+        partScales: nextPartScales,
         material: updatedMaterial,
         stats: {
           maxHp: Math.round(clamp(basePlayer.stats.maxHp * (powerMult > 1.1 ? powerMult : 1.05), 10, 5000)),
@@ -560,6 +1038,7 @@ export class AssetVisualSubagent {
         name: finalName,
         description: `Fork de ${sourceEnv.name}${localElement ? ` (${localElement.label})` : ''}${localColor ? ` cor ${localColor.label}` : ''}.${attInfo.note}`,
         tags: [
+          opts.archetypeOverride ?? basePlayer.archetype,
           localElement?.element ?? '',
           localColor?.label.toLowerCase() ?? '',
           opts.mountable ? 'montaria' : '',
@@ -612,13 +1091,14 @@ export class AssetVisualSubagent {
       const isTurbo = /(turbo|nitro|veloz|rapido|super|hiper)/.test(clause);
 
       const updatedMaterial = applyMaterialPatch(baseItem.material, localColor, localElement, true);
-      const nextScale = clamp(localScale ? baseItem.scale * localScale.multiplier : baseItem.scale, 0.1, 25.0);
+      const nextScale = clamp(localScale ? baseItem.scale * Math.min(localScale.multiplier, 1.8) : baseItem.scale, 0.1, 25.0);
       const nextSpeed = clamp(baseItem.maxSpeed + (opts.speedBoost ?? (isTurbo ? 8 : 0)), 1, 70);
 
       const env = buildForkEnvelope(sourceEnv, {
         name: finalName,
         description: `Fork modular de ${sourceEnv.name}${isTurbo ? ' (Turbo)' : ''}.${attInfo.note}`,
         tags: [
+          baseItem.vehicleClass ?? baseItem.weaponCategory ?? baseItem.itemType,
           localElement?.element ?? '',
           localColor?.label.toLowerCase() ?? '',
           isTurbo ? 'turbo' : '',
@@ -641,7 +1121,7 @@ export class AssetVisualSubagent {
       artifacts.push({
         kind: 'item',
         envelope: env,
-        spawnPosition: offsetPos(ctx.anchorPosition, 5 + spawnOffset * 4.5, baseItem.vehicleClass === 'spaceship' ? 4 : 0.4, 2),
+        spawnPosition: offsetPos(ctx.anchorPosition, 5 + spawnOffset * 4.5, baseItem.vehicleClass === 'spaceship' || baseItem.vehicleClass === 'plane' ? 4 : 0.4, 2),
         forkedFromId: sourceEnv.id,
         summary: `Fork de "${sourceEnv.name}" -> "${finalName}"${baseItem.itemType === 'vehicle' ? ` (maxSpeed ${Math.round(nextSpeed)})` : ''}.${attInfo.note}`,
       });
@@ -649,7 +1129,119 @@ export class AssetVisualSubagent {
       return true;
     };
 
-    // Match composite players first (knight + wolf, orc, dragon, horse, mage, golem)
+    // Match V2 archetypes first (robot, mecha, ninja, elf, archer, demon, troll, skeleton, cyberpunk, sport, giant)
+    const isMechVehicle = /(mech|mecha)/.test(norm) && /(veiculo|pilotar|dirigir|item|maquina)/.test(norm);
+
+    if (/(robo|robot|androide|cyborg)/.test(norm) || (/(mech|mecha)/.test(norm) && !isMechVehicle)) {
+      const wantsMech = /(mech|mecha)/.test(norm);
+      const isGiant = /(gigante|giant|colossal|titan|enorme)/.test(norm);
+      pushPlayerFork('pl_giant_robot', {
+        clauseRegex: /(robo|robot|androide|cyborg|mech|mecha)/,
+        fallbackName: wantsMech ? 'Mecha Titã' : 'Robô',
+        archetypeOverride: wantsMech ? 'mech' : 'robot',
+        rigPresetOverride: 'mech_v1',
+        metallicArmor: true,
+        mountable: true,
+        extraAccessories: ['jetpack', 'visor'],
+        extraAbilities: ['ab_laser_beam', 'ab_meteor_shower', 'ab_hero_dash'],
+        exactScale: isGiant ? 2.45 : undefined,
+      });
+    }
+
+    if (isMechVehicle) {
+      pushItemFork('veh_titan_mech', {
+        clauseRegex: /(mech|mecha)/,
+        fallbackName: 'Mech de Combate',
+        speedBoost: 6,
+      });
+    }
+
+    if (/(ninja|shinobi|assassino|ladino|rogue)/.test(norm)) {
+      pushPlayerFork('pl_shadow_ninja', {
+        clauseRegex: /(ninja|shinobi|assassino|ladino|rogue)/,
+        fallbackName: 'Ninja',
+        archetypeOverride: 'ninja',
+        rigIdOverride: 'humanoid_kaykit',
+        glbUrlOverride: '/assets/models/characters/rogue.glb',
+        equippedItems: ['item_shadow_katana'],
+        extraAbilities: ['ab_hero_dash', 'ab_cone_cleave', 'ab_solar_slash'],
+      });
+    }
+
+    if (/(elfo|elfa|elf\b|arqueiro|arqueira|archer)/.test(norm)) {
+      const isElf = /(elfo|elfa|elf\b)/.test(norm);
+      pushPlayerFork('pl_elf_archer', {
+        clauseRegex: /(elfo|elfa|elf\b|arqueiro|arqueira|archer)/,
+        fallbackName: isElf ? 'Elfo Arqueiro' : 'Arqueiro',
+        archetypeOverride: isElf ? 'elf' : 'archer',
+        rigIdOverride: 'humanoid_kaykit',
+        glbUrlOverride: '/assets/models/characters/rogue_hooded.glb',
+        partScalesOverride: isElf ? { ears: 1.55 } : undefined,
+        equippedItems: ['item_longbow'],
+        extraAbilities: ['ab_bow_shot', 'ab_hero_dash', 'ab_frost_nova'],
+        decisionArchetype: 'tactical_ranged',
+      });
+    }
+
+    if (/(demonio|demon\b|diabo|balrog)/.test(norm)) {
+      pushPlayerFork('pl_abyss_demon', {
+        clauseRegex: /(demonio|demon\b|diabo|balrog)/,
+        fallbackName: 'Demônio',
+        archetypeOverride: 'demon',
+        canFly: true,
+        extraAccessories: ['horns', 'wings'],
+        factionOverride: /(aliad|meu|ally)/.test(norm) ? 'allies' : 'enemies',
+        extraAbilities: ['ab_dragon_breath', 'ab_cone_cleave', 'ab_meteor_shower'],
+      });
+    }
+
+    if (/(troll|ogro bruto)/.test(norm)) {
+      pushPlayerFork('pl_troll_brute', {
+        clauseRegex: /(troll|ogro bruto)/,
+        fallbackName: 'Troll',
+        archetypeOverride: 'troll',
+        factionOverride: /(aliad|ally)/.test(norm) ? 'allies' : 'enemies',
+      });
+    }
+
+    if (/(esqueleto|skeleton|caveira|lich|morto-vivo)/.test(norm)) {
+      const isCaster = /(mago|mage|lich|feiticeir)/.test(norm);
+      pushPlayerFork(isCaster ? 'pl_skeleton_mage' : 'pl_skeleton_warrior', {
+        clauseRegex: /(esqueleto|skeleton|caveira|lich|morto-vivo)/,
+        fallbackName: isCaster ? 'Esqueleto Mago' : 'Esqueleto Guerreiro',
+        archetypeOverride: 'skeleton',
+        rigIdOverride: 'humanoid_kaykit',
+        glbUrlOverride: isCaster
+          ? '/assets/models/characters/skeleton_mage.glb'
+          : '/assets/models/characters/skeleton_warrior.glb',
+        factionOverride: /(aliad|ally)/.test(norm) ? 'allies' : 'enemies',
+      });
+    }
+
+    if (/(cyberpunk|gunner|atirador|soldado futurista)/.test(norm)) {
+      pushPlayerFork('pl_cyber_gunner', {
+        clauseRegex: /(cyberpunk|gunner|atirador|soldado futurista)/,
+        fallbackName: 'Cyberpunk',
+        archetypeOverride: 'cyberpunk',
+        equippedItems: ['item_plasma_rifle'],
+        extraAbilities: ['ab_gun_burst', 'ab_laser_beam', 'ab_hero_dash'],
+        decisionArchetype: 'tactical_ranged',
+      });
+    }
+
+    if (/(esport|sport|atleta|futebol|corredor)/.test(norm)) {
+      pushPlayerFork('pl_knight_solar', {
+        clauseRegex: /(esport|sport|atleta|futebol|corredor)/,
+        fallbackName: 'Atleta',
+        archetypeOverride: 'sport',
+        rigIdOverride: 'humanoid_kaykit',
+        glbUrlOverride: '/assets/models/characters/rogue.glb',
+        equippedItems: [],
+        extraAbilities: ['ab_hero_dash', 'ab_solar_heal'],
+      });
+    }
+
+    // Match composite classic players (knight + wolf, dragon, horse, orc, mage, golem, pirate)
     if (/(cavaleiro|knight|paladino|paladin)/.test(norm)) {
       const clause = extractLocalClause(norm, /(cavaleiro|knight|paladino|paladin)/);
       const isIce = detectElement(clause)?.element === 'ice' || (globalElement?.element === 'ice' && !/(mago|dragao)/.test(clause));
@@ -693,7 +1285,7 @@ export class AssetVisualSubagent {
       });
     }
 
-    if (/(orc|ogro|ogre)/.test(norm)) {
+    if (/(orc|ogro|ogre)/.test(norm) && !/(troll)/.test(norm)) {
       const wantsBoss = /(chefe|boss|gigante|giant|rei|lider)/.test(norm);
       const hasArmor = /(armadura|armor|dourad|ouro|metal)/.test(norm);
       pushPlayerFork(wantsBoss ? 'pl_orc_boss' : 'pl_orc_warrior', {
@@ -705,19 +1297,19 @@ export class AssetVisualSubagent {
       });
     }
 
-    if (/(mago|mage|feiticeiro|wizard|bruxo|arcanista|clerigo)/.test(norm)) {
-      pushPlayerFork('pl_royal_guard', {
+    if (/(mago|mage|feiticeiro|wizard|bruxo|arcanista|clerigo)/.test(norm) && !/(esqueleto|skeleton)/.test(norm)) {
+      pushPlayerFork('pl_arcane_mage', {
         clauseRegex: /(mago|mage|feiticeiro|wizard|bruxo|arcanista|clerigo)/,
         fallbackName: 'Mago',
         archetypeOverride: 'mage',
         decisionArchetype: 'tactical_ranged',
-        equippedItems: ['item_crystal'],
-        extraAbilities: ['ab_storm_bolt', 'ab_frost_nova', 'ab_solar_heal'],
+        equippedItems: ['item_storm_staff'],
+        extraAbilities: ['ab_storm_bolt', 'ab_frost_nova', 'ab_meteor_shower', 'ab_solar_heal'],
       });
     }
 
-    if (/(golem|tita\b|colosso|sentinela de pedra)/.test(norm)) {
-      pushPlayerFork('pl_orc_boss', {
+    if (/(golem|tita\b|colosso|sentinela de pedra)/.test(norm) && !/(robo|robot|mech)/.test(norm)) {
+      pushPlayerFork('pl_obsidian_golem', {
         clauseRegex: /(golem|tita\b|colosso|sentinela de pedra)/,
         fallbackName: 'Golem',
         archetypeOverride: 'golem',
@@ -735,7 +1327,42 @@ export class AssetVisualSubagent {
       });
     }
 
-    // Match vehicles & items
+    // Standalone "gigante" when no specific species matched yet
+    if (artifacts.length === 0 && /\b(gigante|giant)\b/.test(norm)) {
+      pushPlayerFork('pl_troll_brute', {
+        clauseRegex: /(gigante|giant)/,
+        fallbackName: 'Gigante',
+        archetypeOverride: 'giant',
+        exactScale: 2.6,
+        factionOverride: /(aliad|ally)/.test(norm) ? 'allies' : 'enemies',
+      });
+    }
+
+    // Match vehicles & weapons (V2 + classic)
+    if (/(moto|motocicleta|motorcycle|bike)/.test(norm)) {
+      pushItemFork('veh_cyber_moto', {
+        clauseRegex: /(moto|motocicleta|motorcycle|bike)/,
+        fallbackName: 'Moto Turbo',
+        speedBoost: 8,
+      });
+    }
+
+    if (/(tanque|tank|blindado)/.test(norm)) {
+      pushItemFork('veh_iron_tank', {
+        clauseRegex: /(tanque|tank|blindado)/,
+        fallbackName: 'Tanque Blindado',
+        attackBoost: 14,
+      });
+    }
+
+    if (/(aviao|airplane|plane|jato|jet\b)/.test(norm) || (/\bcaca\b/.test(norm) && !/(espacial|estelar)/.test(norm))) {
+      pushItemFork('veh_sky_jet', {
+        clauseRegex: /(aviao|airplane|plane|jato|jet\b|caca)/,
+        fallbackName: 'Caça Supersônico',
+        speedBoost: 10,
+      });
+    }
+
     if (/(carro|car\b|coupe|buggy|veiculo turbo|bolide)/.test(norm)) {
       pushItemFork('veh_turbo_car', {
         clauseRegex: /(carro|car\b|coupe|buggy|veiculo turbo|bolide)/,
@@ -757,6 +1384,46 @@ export class AssetVisualSubagent {
         clauseRegex: /(nave|starfighter|espacial|caca estelar|spaceship|foguet)/,
         fallbackName: 'Nave Estelar',
         speedBoost: 8,
+      });
+    }
+
+    if (/\b(arco|bow|besta|crossbow)\b/.test(norm) && !/(arqueir|elf)/.test(norm)) {
+      pushItemFork('item_longbow', {
+        clauseRegex: /(arco|bow|besta|crossbow)/,
+        fallbackName: 'Arco Longo',
+        attackBoost: 8,
+      });
+    }
+
+    if (/\b(rifle|pistola|gun|blaster|arma de fogo)\b/.test(norm) && !/(cyberpunk|gunner)/.test(norm)) {
+      pushItemFork('item_plasma_rifle', {
+        clauseRegex: /(rifle|pistola|gun|blaster|arma de fogo)/,
+        fallbackName: 'Rifle de Plasma',
+        attackBoost: 10,
+      });
+    }
+
+    if (/\b(katana|adaga|dagger)\b/.test(norm) && !/(ninja)/.test(norm)) {
+      pushItemFork('item_shadow_katana', {
+        clauseRegex: /(katana|adaga|dagger)/,
+        fallbackName: 'Katana',
+        attackBoost: 10,
+      });
+    }
+
+    if (/\b(cajado|staff|varinha)\b/.test(norm) && !/(mago|mage)/.test(norm)) {
+      pushItemFork('item_storm_staff', {
+        clauseRegex: /(cajado|staff|varinha)/,
+        fallbackName: 'Cajado',
+        attackBoost: 9,
+      });
+    }
+
+    if (/\b(grimorio|livro|spellbook)\b/.test(norm)) {
+      pushItemFork('item_cc0_spellbook', {
+        clauseRegex: /(grimorio|livro|spellbook)/,
+        fallbackName: 'Grimório',
+        attackBoost: 6,
       });
     }
 
@@ -949,8 +1616,9 @@ export class RulesAbilityEventSubagent {
     if (this.openRouter?.isConfigured()) {
       try {
         const system = [
-          'Você é o RulesAbilityEventSubagent da Fanya Engine 3D (contexto isolado).',
+          'Você é o RulesAbilityEventSubagent da Fanya Engine 3D V2 (contexto isolado).',
           'Use EXCLUSIVAMENTE ações da ActionRegistry fechada: deal_damage, apply_element, heal, spawn_projectile, aoe_blast, dash_impulse, craft_item, drop_item, equip_item, spawn_entity, buff_stat, set_atmosphere, start_event.',
+          'Campos MOBA opcionais em AbilityBlueprint: aimShape (instant|cone|circle_self|circle_ground|line_beam|dash_arrow), coneAngleDeg [15,160], aoeRadius [1,25], beamWidth [0.6,6], isGapCloser, meteorCount [0,8].',
           'Cooldown >= 0.25s. Event durationSec entre 15 e 600.',
           'Retorne APENAS JSON: {"artifacts": [{"kind": "ability"|"event", "summary": string, "payload": AbilityBlueprint|EventBlueprint}]}.',
           buildContextPrompt(ctx),
@@ -1001,17 +1669,97 @@ export class RulesAbilityEventSubagent {
     const element: ElementType = elementInfo?.element ?? 'arcane';
     const out: SynthesizedArtifact[] = [];
 
-    const wantsAbility = /(magia|habilidade|ability|feitico|spell|poder|ataque|cura|heal|bola de fogo|fireball|nevasca|blizzard)/.test(norm);
+    const wantsAbility =
+      /(magia|habilidade|ability|feitico|spell|poder|ataque|cura|heal|bola de fogo|fireball|nevasca|blizzard|meteoro|meteor|laser|feixe|beam|cone|leque|varredura|dash|investida)/.test(
+        norm,
+      );
     const wantsEvent = /(evento|event|chefe|boss|quest|missao|invasao|onda|tormenta|tempestade)/.test(norm);
 
     if (wantsAbility) {
+      const isMeteor = /(meteoro|meteor|chuva de fogo|chuva meteor)/.test(norm);
+      const isLaser = /(laser|feixe|beam|raio laser)/.test(norm);
+      const isCone = /(cone|leque|varredura|sopro)/.test(norm);
       const isHeal = /(cura|heal|regenera|vida|vital|bencao)/.test(norm);
-      const isDash = /(dash|investida|teleporte|salto|impulso)/.test(norm);
+      const isDash = /(dash|investida|teleporte|salto|impulso|blink)/.test(norm);
       const isAoe = /(nova|onda|tempestade|nevasca|blizzard|explosao|area|aoe)/.test(norm);
 
       let ability: AbilityBlueprint;
 
-      if (isHeal) {
+      if (isMeteor) {
+        const meteorEl: ElementType = elementInfo?.element ?? 'fire';
+        ability = {
+          id: shortId('ab_meteor'),
+          name: `Chuva de Meteoros ${elementInfo ? elementInfo.label : 'Ígnea'}`,
+          description: 'Invoca 5 meteoros sobre a área alvo marcada no chão.',
+          element: meteorEl,
+          icon: 'flame',
+          cooldown: 6.0,
+          energyCost: 30,
+          range: 38,
+          aimShape: 'circle_ground',
+          coneAngleDeg: 70,
+          aoeRadius: 8.5,
+          beamWidth: 2.2,
+          isGapCloser: false,
+          meteorCount: 5,
+          inputs: ['aim_point', 'energy'],
+          outputs: ['meteor_impact', `aoe_${meteorEl}`, 'shake'],
+          formula: 'attack * 2.1 + 28',
+          actions: [
+            { type: 'aoe_blast', element: meteorEl, amount: 65, radius: 8.5 },
+            { type: 'apply_element', element: meteorEl, durationSec: 6 },
+          ],
+        };
+      } else if (isLaser) {
+        const beamEl: ElementType = elementInfo?.element ?? 'lightning';
+        ability = {
+          id: shortId('ab_laser'),
+          name: `Feixe Laser ${elementInfo ? elementInfo.label : 'Orbital'}`,
+          description: 'Dispara um feixe de energia contínuo e perfurante em linha reta.',
+          element: beamEl,
+          icon: 'zap',
+          cooldown: 3.8,
+          energyCost: 24,
+          range: 42,
+          aimShape: 'line_beam',
+          coneAngleDeg: 30,
+          aoeRadius: 4,
+          beamWidth: 2.4,
+          isGapCloser: false,
+          meteorCount: 0,
+          inputs: ['aim_direction', 'energy'],
+          outputs: ['piercing_beam', `element_${beamEl}`, 'signal'],
+          formula: 'attack * 1.9 + 24',
+          actions: [
+            { type: 'aoe_blast', element: beamEl, amount: 58, radius: 4.5 },
+            { type: 'apply_element', element: beamEl, durationSec: 5 },
+          ],
+        };
+      } else if (isCone) {
+        ability = {
+          id: shortId('ab_cone'),
+          name: `Varredura em Cone ${elementInfo ? elementInfo.label : ''}`.trim(),
+          description: 'Ataque frontal amplo em leque de 90 graus.',
+          element,
+          icon: 'swords',
+          cooldown: 2.0,
+          energyCost: 12,
+          range: 11,
+          aimShape: 'cone',
+          coneAngleDeg: 90,
+          aoeRadius: 6,
+          beamWidth: 2.0,
+          isGapCloser: false,
+          meteorCount: 0,
+          inputs: ['aim_direction', 'equipped_weapon'],
+          outputs: ['cone_damage', 'knockback', 'signal'],
+          formula: 'attack * 1.45 + weaponBonus',
+          actions: [
+            { type: 'aoe_blast', element, amount: 38, radius: 6.5 },
+            { type: 'apply_element', element, durationSec: 4 },
+          ],
+        };
+      } else if (isHeal) {
         ability = {
           id: shortId('ab_heal'),
           name: elementInfo ? `Cura ${elementInfo.label}` : 'Cura Radiante',
@@ -1021,6 +1769,12 @@ export class RulesAbilityEventSubagent {
           cooldown: 4.0,
           energyCost: 16,
           range: 4,
+          aimShape: 'circle_self',
+          coneAngleDeg: 70,
+          aoeRadius: 5,
+          beamWidth: 2.0,
+          isGapCloser: false,
+          meteorCount: 0,
           inputs: ['caster_stats', 'energy'],
           outputs: ['heal', 'buff_defense', 'signal'],
           formula: '75 + defense * 1.2',
@@ -1030,15 +1784,27 @@ export class RulesAbilityEventSubagent {
           ],
         };
       } else if (isDash) {
+        const dashElLabel =
+          element === 'lightning'
+            ? 'Elétrica'
+            : element === 'arcane'
+              ? 'Arcana'
+              : (elementInfo?.label ?? 'Arcana');
         ability = {
           id: shortId('ab_dash'),
-          name: `Investida ${elementInfo ? elementInfo.label : 'Arcana'}`,
-          description: 'Impulso rápido seguido de explosão elemental de impacto.',
+          name: `Investida ${dashElLabel}`,
+          description: 'Avanço rápido de fechamento de distância com impacto elemental.',
           element,
           icon: 'wind',
           cooldown: 2.2,
           energyCost: 12,
-          range: 12,
+          range: 14,
+          aimShape: 'dash_arrow',
+          coneAngleDeg: 45,
+          aoeRadius: 4.8,
+          beamWidth: 2.0,
+          isGapCloser: true,
+          meteorCount: 0,
           inputs: ['target_direction', 'energy'],
           outputs: ['dash_impulse', 'aoe_damage', 'signal'],
           formula: 'attack * 1.25 + 14',
@@ -1067,6 +1833,7 @@ export class RulesAbilityEventSubagent {
                 : element === 'water'
                   ? 'Torrente Aquática'
                   : `Pulso ${elementInfo?.label ?? 'Arcano'}`;
+        const aimShape: AimShape = isAoe ? 'circle_self' : 'line_beam';
 
         ability = {
           id: shortId(`ab_${element}`),
@@ -1077,6 +1844,12 @@ export class RulesAbilityEventSubagent {
           cooldown: isAoe ? 2.8 : 1.35,
           energyCost: isAoe ? 20 : 14,
           range: isAoe ? 14 : 36,
+          aimShape,
+          coneAngleDeg: 70,
+          aoeRadius: isAoe ? 10.5 : 4,
+          beamWidth: 1.8,
+          isGapCloser: false,
+          meteorCount: 0,
           inputs: ['target_direction', 'energy', 'caster_stats'],
           outputs: [isAoe ? 'aoe_damage' : 'projectile', `element_${element}`, 'signal'],
           formula: 'attack * 1.35 + 18 - targetDefense * 0.25',
@@ -1098,10 +1871,10 @@ export class RulesAbilityEventSubagent {
           'ability',
           ability as unknown as Record<string, unknown> & { id: string; name: string },
           ability.description,
-          ['ability', ability.element, 'combat'],
+          ['ability', ability.element, ability.aimShape, 'combat'],
           ctx.activeWorldId,
         ),
-        summary: `Ability "${ability.name}" [${ability.element}] criada (cooldown ${ability.cooldown}s, ${ability.actions.length} ações).`,
+        summary: `Ability "${ability.name}" [${ability.element}, ${ability.aimShape}] criada (cooldown ${ability.cooldown}s, ${ability.actions.length} ações).`,
       });
     }
 
@@ -1117,7 +1890,9 @@ export class RulesAbilityEventSubagent {
           ? 'pl_dragon_elder'
           : /(lobo|wolf)/.test(norm)
             ? 'pl_frost_wolf'
-            : 'pl_orc_boss';
+            : /(robo|robot|mech)/.test(norm)
+              ? 'pl_giant_robot'
+              : 'pl_orc_boss';
 
       const eventPayload: EventBlueprint = isWeather
         ? {

@@ -1,7 +1,8 @@
 import * as THREE from 'three';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { clone as skeletonClone } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import {
-  type AnimationState,
   type BlueprintEnvelope,
   type GlbImportReport,
   type ItemBlueprint,
@@ -9,18 +10,27 @@ import {
   type SocketName,
 } from '../core/schemas';
 import type { RendererBootstrap } from '../render/RendererBootstrap';
+import {
+  detectRigId,
+  retargetClipsToSkeleton,
+  scoreAndMapAnimations,
+  stripHorizontalRootMotion,
+} from './AnimationRetargeter';
+import { SHARED_HUMANOID_ANIM_LIBRARY } from './curatedCatalog';
 
+export const MAX_GLB_SIZE_BYTES = 25 * 1024 * 1024;
 const MOBILE_MAX_BYTES = 8 * 1024 * 1024;
 const MOBILE_MAX_TRIANGLES = 80_000;
+const DEFAULT_DRACO_PATH = '/draco/';
 
 const BONE_SOCKET_PATTERNS: Array<{ socket: SocketName; patterns: RegExp[] }> = [
   {
     socket: 'hand_right_socket',
-    patterns: [/mixamorig:?righthand/i, /hand[._-]?r\b/i, /right[._-]?hand/i, /r[._-]?hand/i, /wrist[._-]?r/i],
+    patterns: [/mixamorig:?righthand/i, /handslot[._-]?r/i, /hand[._-]?r\b/i, /right[._-]?hand/i, /r[._-]?hand/i, /wrist[._-]?r/i],
   },
   {
     socket: 'hand_left_socket',
-    patterns: [/mixamorig:?lefthand/i, /hand[._-]?l\b/i, /left[._-]?hand/i, /l[._-]?hand/i, /wrist[._-]?l/i],
+    patterns: [/mixamorig:?lefthand/i, /handslot[._-]?l/i, /hand[._-]?l\b/i, /left[._-]?hand/i, /l[._-]?hand/i, /wrist[._-]?l/i],
   },
   {
     socket: 'head_socket',
@@ -44,27 +54,101 @@ const BONE_SOCKET_PATTERNS: Array<{ socket: SocketName; patterns: RegExp[] }> = 
   },
 ];
 
-const ANIM_STATE_PATTERNS: Array<{ state: AnimationState; patterns: RegExp[] }> = [
-  { state: 'idle', patterns: [/idle/i, /stand/i, /breath/i, /rest/i] },
-  { state: 'walk', patterns: [/walk/i, /march/i, /trot/i] },
-  { state: 'run', patterns: [/run/i, /sprint/i, /jog/i] },
-  { state: 'gallop', patterns: [/gallop/i, /canter/i] },
-  { state: 'fly', patterns: [/fly/i, /flap/i, /glide/i, /hover/i] },
-  { state: 'primary_attack', patterns: [/attack/i, /slash/i, /swing/i, /strike/i, /punch/i, /bite/i] },
-  { state: 'hit_react', patterns: [/hit/i, /hurt/i, /damage/i, /stagger/i] },
-  { state: 'death', patterns: [/death/i, /die/i, /fall/i, /dead/i] },
-];
+export type GlbCategory = 'player' | 'item' | 'vehicle' | 'prop';
 
 export interface InstantiatedGlbResult {
   root: THREE.Group;
   bones: string[];
   sockets: Partial<Record<SocketName, THREE.Object3D>>;
   animations: THREE.AnimationClip[];
+  mappedAnimations: Record<string, string>;
+  detectedRigId?: string;
+  hasSkeleton: boolean;
+  rootMotionStripped: boolean;
 }
 
-function parseGlbBuffer(buffer: ArrayBuffer, dracoDecoderPath?: string): Promise<GLTF> {
+export interface LoadedGlbAsset {
+  root: THREE.Group;
+  animations: THREE.AnimationClip[];
+  hasSkeleton: boolean;
+  rawAnimations: string[];
+  detectedRigId?: string;
+  rootMotionStripped: boolean;
+}
+
+interface CachedGlbTemplate {
+  scene: THREE.Group;
+  animations: THREE.AnimationClip[];
+  hasSkeleton: boolean;
+  rawAnimations: string[];
+  detectedRigId?: string;
+  rootMotionStripped: boolean;
+}
+
+const glbTemplateCache = new Map<string, Promise<CachedGlbTemplate>>();
+const animLibCache = new Map<string, Promise<THREE.AnimationClip[]>>();
+
+function resolveCategoryHeight(categoryOrHeight?: GlbCategory | number): number {
+  if (typeof categoryOrHeight === 'number' && Number.isFinite(categoryOrHeight)) {
+    return Math.max(0.1, categoryOrHeight);
+  }
+  switch (categoryOrHeight) {
+    case 'item':
+      return 1.1;
+    case 'vehicle':
+      return 2.6;
+    case 'prop':
+      return 3.0;
+    case 'player':
+    default:
+      return 1.9;
+  }
+}
+
+function tagGlbTextures(root: THREE.Object3D): void {
+  root.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    obj.castShadow = true;
+    obj.receiveShadow = true;
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    let hasTex = false;
+    for (const m of mats) {
+      if (m instanceof THREE.MeshStandardMaterial) {
+        if (m.map) {
+          hasTex = true;
+          if (!m.userData.originalMap) m.userData.originalMap = m.map;
+          m.userData.isGlbTexture = true;
+        }
+        if (!m.userData.originalColor) m.userData.originalColor = m.color.clone();
+      }
+    }
+    if (hasTex) {
+      obj.userData.isGlbTexture = true;
+    }
+  });
+}
+
+function hasAnySkeleton(root: THREE.Object3D): boolean {
+  let found = false;
+  root.traverse((obj) => {
+    if (obj instanceof THREE.SkinnedMesh || obj instanceof THREE.Bone || obj.type === 'Bone') {
+      found = true;
+    }
+  });
+  return found;
+}
+
+function parseGlbBuffer(buffer: ArrayBuffer, dracoDecoderPath = DEFAULT_DRACO_PATH): Promise<GLTF> {
   return new Promise((resolve, reject) => {
     const loader = new GLTFLoader();
+    try {
+      if (MeshoptDecoder) {
+        loader.setMeshoptDecoder(MeshoptDecoder);
+      }
+    } catch {
+      // Safe fallback if Meshopt WASM isn't supported in the runtime
+    }
+
     let draco: { dispose?: () => void } | null = null;
     const cleanup = () => {
       try {
@@ -73,27 +157,41 @@ function parseGlbBuffer(buffer: ArrayBuffer, dracoDecoderPath?: string): Promise
         draco = null;
       }
     };
+
     const runParse = () => {
+      const start = () => {
+        try {
+          loader.parse(
+            buffer,
+            '',
+            (gltf) => {
+              cleanup();
+              resolve(gltf);
+            },
+            (err) => {
+              cleanup();
+              reject(err instanceof Error ? err : new Error(String(err)));
+            },
+          );
+        } catch (err) {
+          cleanup();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      };
+
       try {
-        loader.parse(
-          buffer,
-          '',
-          (gltf) => {
-            cleanup();
-            resolve(gltf);
-          },
-          (err) => {
-            cleanup();
-            reject(err instanceof Error ? err : new Error(String(err)));
-          },
-        );
-      } catch (err) {
-        cleanup();
-        reject(err instanceof Error ? err : new Error(String(err)));
+        const ready = (MeshoptDecoder as { ready?: Promise<unknown> } | undefined)?.ready;
+        if (ready && typeof ready.then === 'function') {
+          ready.then(start, start);
+        } else {
+          start();
+        }
+      } catch {
+        start();
       }
     };
 
-    if (dracoDecoderPath) {
+    if (dracoDecoderPath && typeof window !== 'undefined') {
       import('three/examples/jsm/loaders/DRACOLoader.js')
         .then(({ DRACOLoader }) => {
           const instance = new DRACOLoader();
@@ -153,19 +251,6 @@ function detectBonesAndSockets(root: THREE.Object3D): {
   return { bones, sockets };
 }
 
-function mapAnimations(clips: THREE.AnimationClip[]): Record<string, string> {
-  const mapped: Record<string, string> = {};
-  for (const clip of clips) {
-    for (const rule of ANIM_STATE_PATTERNS) {
-      if (mapped[rule.state]) continue;
-      if (rule.patterns.some((re) => re.test(clip.name))) {
-        mapped[rule.state] = clip.name;
-      }
-    }
-  }
-  return mapped;
-}
-
 function measureSceneStats(root: THREE.Object3D): { triangles: number; drawCalls: number } {
   let triangles = 0;
   let drawCalls = 0;
@@ -209,44 +294,169 @@ function normalizeModelTransform(
   return { originalHeight, normalizedScale: scale, root: wrapper };
 }
 
+function cloneTemplate(template: CachedGlbTemplate): THREE.Group {
+  const cloned = template.hasSkeleton
+    ? (skeletonClone(template.scene) as THREE.Group)
+    : (template.scene.clone(true) as THREE.Group);
+
+  cloned.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      if (obj.geometry) {
+        obj.geometry.userData.sharedGlb = true;
+      }
+      if (Array.isArray(obj.material)) {
+        obj.material = obj.material.map((m) => m.clone());
+      } else if (obj.material) {
+        obj.material = obj.material.clone();
+      }
+      obj.castShadow = true;
+      obj.receiveShadow = true;
+    }
+  });
+  tagGlbTextures(cloned);
+  return cloned;
+}
+
 /**
- * Instantiates a normalized GLB Group from a raw ArrayBuffer for live world spawning or Studio previews.
+ * Loads & caches a GLB animation library, stripping horizontal XZ root motion from all clips.
  */
-export async function instantiateFromBuffer(buffer: ArrayBuffer): Promise<InstantiatedGlbResult> {
-  const gltf = await parseGlbBuffer(buffer.slice(0));
-  const { root } = normalizeModelTransform(gltf.scene, 1.9);
-  const { bones, sockets } = detectBonesAndSockets(root);
+export function loadAnimationLibrary(url: string): Promise<THREE.AnimationClip[]> {
+  const existing = animLibCache.get(url);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`Falha ao carregar biblioteca de animações (${res.status}): ${url}`);
+    }
+    const buf = await res.arrayBuffer();
+    const gltf = await parseGlbBuffer(buf);
+    return (gltf.animations ?? []).map((clip) => stripHorizontalRootMotion(clip).clip);
+  })().catch((err) => {
+    animLibCache.delete(url);
+    throw err;
+  });
+
+  animLibCache.set(url, promise);
+  return promise;
+}
+
+/**
+ * Loads & caches a GLB asset from URL (Draco + Meshopt enabled), cloning skinned hierarchies
+ * via `SkeletonUtils.clone` so multiple entities animate completely independently.
+ */
+export async function loadGlbFromUrl(url: string): Promise<LoadedGlbAsset> {
+  let templatePromise = glbTemplateCache.get(url);
+  if (!templatePromise) {
+    templatePromise = (async (): Promise<CachedGlbTemplate> => {
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error(`Falha ao carregar GLB (${res.status}): ${url}`);
+      }
+      const buf = await res.arrayBuffer();
+      const gltf = await parseGlbBuffer(buf);
+      tagGlbTextures(gltf.scene);
+      const { bones } = detectBonesAndSockets(gltf.scene);
+      const hasSkeleton = hasAnySkeleton(gltf.scene) || bones.length > 0;
+      const detectedRigId = detectRigId(bones);
+      const rawClips = gltf.animations ?? [];
+      const rawAnimations = rawClips.map((c) => c.name);
+
+      let strippedAny = false;
+      const processedClips = rawClips.map((clip) => {
+        const resStrip = stripHorizontalRootMotion(clip);
+        if (resStrip.strippedTracks > 0) strippedAny = true;
+        return resStrip.clip;
+      });
+
+      return {
+        scene: gltf.scene,
+        animations: processedClips,
+        hasSkeleton,
+        rawAnimations,
+        detectedRigId,
+        rootMotionStripped: strippedAny,
+      };
+    })().catch((err) => {
+      glbTemplateCache.delete(url);
+      throw err;
+    });
+    glbTemplateCache.set(url, templatePromise);
+  }
+
+  const template = await templatePromise;
   return {
-    root,
-    bones,
-    sockets,
-    animations: gltf.animations ?? [],
+    root: cloneTemplate(template),
+    animations: template.animations.map((c) => c.clone()),
+    hasSkeleton: template.hasSkeleton,
+    rawAnimations: [...template.rawAnimations],
+    detectedRigId: template.detectedRigId,
+    rootMotionStripped: template.rootMotionStripped,
   };
 }
 
 /**
- * Safe offline-capable GLB/GLTF importer with mobile budget checks, auto-scaling,
- * heuristic bone->socket & clip->state binding, and thumbnail capture via RendererBootstrap.
+ * Instantiates a normalized GLB Group from a raw ArrayBuffer for live world spawning or Studio previews.
+ * Backwards-compatible: accepts either a category hint or an explicit numeric height in meters.
+ */
+export async function instantiateFromBuffer(
+  buffer: ArrayBuffer,
+  categoryOrTargetHeight?: GlbCategory | number,
+): Promise<InstantiatedGlbResult> {
+  const gltf = await parseGlbBuffer(buffer.slice(0));
+  tagGlbTextures(gltf.scene);
+  const targetHeight = resolveCategoryHeight(categoryOrTargetHeight);
+  const { root } = normalizeModelTransform(gltf.scene, targetHeight);
+  const { bones, sockets } = detectBonesAndSockets(root);
+  const hasSkeleton = hasAnySkeleton(root) || bones.length > 0;
+  const detectedRigId = detectRigId(bones);
+
+  let strippedAny = false;
+  const rawClips = gltf.animations ?? [];
+  for (const clip of rawClips) {
+    if (stripHorizontalRootMotion(clip).strippedTracks > 0) {
+      strippedAny = true;
+    }
+  }
+  const retargeted = retargetClipsToSkeleton(rawClips, root);
+  const finalClips = retargeted.length > 0 ? retargeted : rawClips.map((c) => stripHorizontalRootMotion(c).clip);
+  const mappedAnimations = scoreAndMapAnimations(finalClips);
+
+  return {
+    root,
+    bones,
+    sockets,
+    animations: finalClips,
+    mappedAnimations,
+    detectedRigId,
+    hasSkeleton,
+    rootMotionStripped: strippedAny || finalClips.length > 0,
+  };
+}
+
+/**
+ * Safe offline-capable GLB/GLTF importer with Draco + Meshopt support, magic-header check,
+ * 25 MB hard cap, auto-scaling, skeleton/rig detection, horizontal root-motion stripping,
+ * automatic shared humanoid animation library binding, and thumbnail capture via RendererBootstrap.
  */
 export class GlbImporter {
-  private dracoDecoderPath?: string;
+  private dracoDecoderPath: string;
 
-  constructor(dracoDecoderPath?: string) {
+  constructor(dracoDecoderPath = DEFAULT_DRACO_PATH) {
     this.dracoDecoderPath = dracoDecoderPath;
   }
 
-  async importFile(
+  async importFromFile(
     file: File,
-    renderer: RendererBootstrap,
-    categoryHint: 'player' | 'vehicle' | 'item' = 'player',
+    kind: GlbCategory = 'player',
+    renderer?: RendererBootstrap,
   ): Promise<{ report: GlbImportReport; rawBuffer: ArrayBuffer }> {
     const rawBuffer = await file.arrayBuffer();
     const warnings: string[] = [];
 
-    const HARD_MAX_BYTES = 10 * 1024 * 1024;
-    if (rawBuffer.byteLength > HARD_MAX_BYTES) {
+    if (rawBuffer.byteLength > MAX_GLB_SIZE_BYTES) {
       throw new Error(
-        `Arquivo .GLB muito grande (${(rawBuffer.byteLength / (1024 * 1024)).toFixed(1)} MB). Limite máximo: 10 MB.`,
+        `Arquivo .GLB muito grande (${(rawBuffer.byteLength / (1024 * 1024)).toFixed(1)} MB). Limite máximo: 25 MB.`,
       );
     }
     if (file.name.toLowerCase().endsWith('.glb')) {
@@ -266,42 +476,111 @@ export class GlbImporter {
     }
 
     const gltf = await parseGlbBuffer(rawBuffer.slice(0), this.dracoDecoderPath);
+    tagGlbTextures(gltf.scene);
     const { triangles, drawCalls } = measureSceneStats(gltf.scene);
 
     if (triangles > MOBILE_MAX_TRIANGLES) {
       warnings.push(`Contagem de triângulos (${triangles.toLocaleString()}) excede orçamento mobile (80.000).`);
     }
 
-    const targetHeight = categoryHint === 'vehicle' ? 4.5 : categoryHint === 'player' ? 1.9 : 1.6;
+    const targetHeight = resolveCategoryHeight(kind);
     const { originalHeight, normalizedScale, root } = normalizeModelTransform(gltf.scene, targetHeight);
     const { bones, sockets } = detectBonesAndSockets(root);
-    const mappedAnimations = mapAnimations(gltf.animations ?? []);
+    const hasSkeleton = hasAnySkeleton(root) || bones.length > 0;
+    const detectedRigId = detectRigId(bones);
 
-    // Render studio thumbnail using the shared renderer context
-    const thumbScene = new THREE.Scene();
-    thumbScene.background = new THREE.Color('#0c1424');
-    thumbScene.add(new THREE.HemisphereLight('#b3d4fc', '#2b3140', 1.1));
-    const key = new THREE.DirectionalLight('#fff2dc', 2.4);
-    key.position.set(4, 6, 5);
-    const rim = new THREE.DirectionalLight('#38bdf8', 1.2);
-    rim.position.set(-4, 3, -5);
-    thumbScene.add(key, rim);
-    thumbScene.add(root);
+    const rawClips = gltf.animations ?? [];
+    const rawAnimations = rawClips.map((c) => c.name);
+    let rootMotionStripped = false;
+    let finalClips = rawClips.map((c) => {
+      const s = stripHorizontalRootMotion(c);
+      if (s.strippedTracks > 0) rootMotionStripped = true;
+      return s.clip;
+    });
 
-    const box = new THREE.Box3().setFromObject(root);
-    const size = new THREE.Vector3();
-    const center = new THREE.Vector3();
-    box.getSize(size);
-    box.getCenter(center);
-    const radius = Math.max(0.8, size.length() * 0.52);
+    let retargetedFromLibrary: string | undefined;
+    if (hasSkeleton && rawAnimations.length === 0) {
+      try {
+        const libClips = await loadAnimationLibrary(SHARED_HUMANOID_ANIM_LIBRARY.glbUrl);
+        const retargeted = retargetClipsToSkeleton(libClips, root);
+        if (retargeted.length > 0) {
+          finalClips = retargeted;
+          retargetedFromLibrary = SHARED_HUMANOID_ANIM_LIBRARY.id;
+          rootMotionStripped = true;
+        }
+      } catch {
+        warnings.push('Biblioteca compartilhada de animações indisponível offline; fallback procedural ativo.');
+      }
+    }
 
-    const cam = new THREE.PerspectiveCamera(38, 320 / 200, 0.05, 200);
-    cam.position.set(center.x + radius * 1.45, center.y + radius * 0.58, center.z + radius * 1.85);
-    cam.lookAt(center);
+    const mappedAnimations = scoreAndMapAnimations(finalClips);
 
-    const thumbnailUrl = renderer.captureThumbnail(thumbScene, cam, 320, 200);
+    // Optional studio thumbnail capture via shared renderer context
+    let thumbnailUrl = '';
+    if (renderer) {
+      const thumbScene = new THREE.Scene();
+      thumbScene.background = new THREE.Color('#0c1424');
+      thumbScene.add(new THREE.HemisphereLight('#b3d4fc', '#2b3140', 1.1));
+      const key = new THREE.DirectionalLight('#fff2dc', 2.4);
+      key.position.set(4, 6, 5);
+      const rim = new THREE.DirectionalLight('#38bdf8', 1.2);
+      rim.position.set(-4, 3, -5);
+      thumbScene.add(key, rim);
+      thumbScene.add(root);
 
-    // Build Blueprint envelope so imported GLB is immediately forkable & serializable
+      const box = new THREE.Box3().setFromObject(root);
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+      const radius = Math.max(0.8, size.length() * 0.52);
+
+      const cam = new THREE.PerspectiveCamera(38, 320 / 200, 0.05, 200);
+      cam.position.set(center.x + radius * 1.45, center.y + radius * 0.58, center.z + radius * 1.85);
+      cam.lookAt(center);
+
+      thumbnailUrl = renderer.captureThumbnail(thumbScene, cam, 320, 200);
+
+      // Dispose preview geometries, materials, and embedded textures created for thumbnail parse
+      const disposedTextures = new Set<THREE.Texture>();
+      const texKeys = [
+        'map',
+        'normalMap',
+        'roughnessMap',
+        'metalnessMap',
+        'emissiveMap',
+        'aoMap',
+        'bumpMap',
+        'alphaMap',
+        'lightMap',
+      ] as const;
+      thumbScene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry.dispose();
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const m of mats) {
+            const rec = m as unknown as Record<string, unknown>;
+            for (const keyName of texKeys) {
+              const tex = rec[keyName];
+              if (tex instanceof THREE.Texture && !disposedTextures.has(tex)) {
+                disposedTextures.add(tex);
+                tex.dispose();
+              }
+            }
+            m.dispose();
+          }
+        }
+      });
+    } else {
+      root.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry.dispose();
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const m of mats) m.dispose();
+        }
+      });
+    }
+
     const now = new Date().toISOString();
     const cleanName = file.name.replace(/\.(glb|gltf)$/i, '').replace(/[_-]+/g, ' ').trim() || 'GLB Importado';
     const idSlug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 24) || 'asset';
@@ -323,13 +602,14 @@ export class GlbImporter {
     };
 
     let blueprint: BlueprintEnvelope;
-    if (categoryHint === 'player') {
+    if (kind === 'player') {
       const payload: PlayerBlueprint = {
         id,
         name: cleanName,
         archetype: 'custom',
         faction: 'allies',
         rigPreset: 'humanoid_v1',
+        rigId: detectedRigId,
         scale: 1.0,
         mountable: false,
         canFly: false,
@@ -367,11 +647,11 @@ export class GlbImporter {
         payload: payload as unknown as Record<string, unknown>,
       };
     } else {
-      const isVeh = categoryHint === 'vehicle';
+      const isVeh = kind === 'vehicle';
       const payload: ItemBlueprint = {
         id,
         name: cleanName,
-        itemType: isVeh ? 'vehicle' : 'prop',
+        itemType: isVeh ? 'vehicle' : kind === 'prop' ? 'prop' : 'weapon',
         vehicleClass: isVeh ? 'car' : undefined,
         rigPreset: isVeh ? 'vehicle_wheel_v1' : 'prop_static',
         socket: isVeh ? 'pilot_socket' : undefined,
@@ -397,7 +677,7 @@ export class GlbImporter {
         kind: 'item',
         name: cleanName,
         description: `Asset GLB importado (${triangles.toLocaleString()} tris).`,
-        tags: ['glb', 'importado', categoryHint],
+        tags: ['glb', 'importado', kind],
         parentId: null,
         ownerId: 'local-creator',
         visibility: 'public',
@@ -408,37 +688,6 @@ export class GlbImporter {
         payload: payload as unknown as Record<string, unknown>,
       };
     }
-
-    // Dispose preview geometries, materials, and embedded textures created for thumbnail parse
-    const disposedTextures = new Set<THREE.Texture>();
-    const texKeys = [
-      'map',
-      'normalMap',
-      'roughnessMap',
-      'metalnessMap',
-      'emissiveMap',
-      'aoMap',
-      'bumpMap',
-      'alphaMap',
-      'lightMap',
-    ] as const;
-    thumbScene.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        obj.geometry.dispose();
-        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-        for (const m of mats) {
-          const rec = m as unknown as Record<string, unknown>;
-          for (const key of texKeys) {
-            const tex = rec[key];
-            if (tex instanceof THREE.Texture && !disposedTextures.has(tex)) {
-              disposedTextures.add(tex);
-              tex.dispose();
-            }
-          }
-          m.dispose();
-        }
-      }
-    });
 
     const mappedSockets = Object.keys(sockets) as SocketName[];
 
@@ -452,11 +701,25 @@ export class GlbImporter {
         originalHeight,
         normalizedScale,
         detectedBones: bones,
+        rawAnimations,
+        detectedRigId,
+        hasSkeleton,
+        rootMotionStripped,
+        retargetedFromLibrary,
         mappedSockets,
         mappedAnimations,
         warnings,
         blueprint,
       },
     };
+  }
+
+  /** Backwards-compatible V1 wrapper delegating to `importFromFile`. */
+  async importFile(
+    file: File,
+    renderer: RendererBootstrap,
+    categoryHint: 'player' | 'vehicle' | 'item' = 'player',
+  ): Promise<{ report: GlbImportReport; rawBuffer: ArrayBuffer }> {
+    return this.importFromFile(file, categoryHint, renderer);
   }
 }
