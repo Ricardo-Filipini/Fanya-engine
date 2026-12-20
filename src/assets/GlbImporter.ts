@@ -26,15 +26,15 @@ const DEFAULT_DRACO_PATH = '/draco/';
 const BONE_SOCKET_PATTERNS: Array<{ socket: SocketName; patterns: RegExp[] }> = [
   {
     socket: 'hand_right_socket',
-    patterns: [/mixamorig:?righthand/i, /handslot[._-]?r/i, /hand[._-]?r\b/i, /right[._-]?hand/i, /r[._-]?hand/i, /wrist[._-]?r/i],
+    patterns: [/mixamorig:?righthand/i, /handslot[._-]?r/i, /hand[._-]?r\b/i, /right[._-]?hand/i, /r[._-]?hand/i, /wrist[._-]?r/i, /mao[._-]?dir|mao[._-]?d\b/i],
   },
   {
     socket: 'hand_left_socket',
-    patterns: [/mixamorig:?lefthand/i, /handslot[._-]?l/i, /hand[._-]?l\b/i, /left[._-]?hand/i, /l[._-]?hand/i, /wrist[._-]?l/i],
+    patterns: [/mixamorig:?lefthand/i, /handslot[._-]?l/i, /hand[._-]?l\b/i, /left[._-]?hand/i, /l[._-]?hand/i, /wrist[._-]?l/i, /mao[._-]?esq|mao[._-]?e\b/i],
   },
   {
     socket: 'head_socket',
-    patterns: [/mixamorig:?head/i, /\bhead\b/i, /\bskull\b/i, /\bcranium\b/i],
+    patterns: [/mixamorig:?head/i, /\bhead\b/i, /\bskull\b/i, /\bcranium\b/i, /cabeca/i],
   },
   {
     socket: 'chest_socket',
@@ -46,11 +46,11 @@ const BONE_SOCKET_PATTERNS: Array<{ socket: SocketName; patterns: RegExp[] }> = 
   },
   {
     socket: 'saddle_socket',
-    patterns: [/saddle/i, /mount/i, /pelvis/i, /hips/i],
+    patterns: [/saddle/i, /mount/i, /pelvis/i, /hips/i, /sela|montaria/i],
   },
   {
     socket: 'pilot_socket',
-    patterns: [/cockpit/i, /seat/i, /pilot/i, /cabin/i],
+    patterns: [/cockpit/i, /seat/i, /pilot/i, /cabin/i, /banco|cabine|volante|assento|porta[._-]?e/i],
   },
 ];
 

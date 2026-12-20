@@ -11,6 +11,7 @@ import {
 import { AnimationSystem } from '../assets/AnimationSystem';
 import { retargetClipsToSkeleton } from '../assets/AnimationRetargeter';
 import { SHARED_HUMANOID_ANIM_LIBRARY } from '../assets/curatedCatalog';
+import { loadExternalCatalogManifest } from '../assets/ExternalCatalogLoader';
 import { GlbImporter, instantiateFromBuffer, loadAnimationLibrary, loadGlbFromUrl } from '../assets/GlbImporter';
 import {
   buildItemVisual,
@@ -886,6 +887,19 @@ export class GameEngine {
       if (savedSkills.length > 0) {
         this.harness.loadSavedSkills(savedSkills);
       }
+
+      // Optional external assets-catalog manifest (generated locally via pnpm sync:catalog)
+      void loadExternalCatalogManifest().then((externalBlueprints) => {
+        if (this.disposed || externalBlueprints.length === 0) return;
+        for (const bp of externalBlueprints) {
+          if (this.registry.get(bp.id)) continue;
+          try {
+            this.registry.register(bp);
+          } catch {
+            // Skip invalid external catalog blueprint
+          }
+        }
+      });
 
       // Opportunistic cloud sync if Supabase env vars are configured
       if (this.supabase.isConfigured()) {

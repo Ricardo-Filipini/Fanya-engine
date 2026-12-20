@@ -7,3 +7,20 @@ dist
 .DS_Store
 coverage
 .vite
+
+# Local 3D asset catalog heavy binaries & zip staging (keep catalog.json, CATALOG.md, scripts)
+assets-catalog/raw-zips/
+assets-catalog/manual-zips/
+assets-catalog/mega-packs/
+assets-catalog/**/*.glb
+assets-catalog/**/*.gltf
+assets-catalog/**/*.bin
+assets-catalog/**/*.fbx
+assets-catalog/**/*.obj
+assets-catalog/**/*.zip
+assets-catalog/**/*.png
+assets-catalog/**/*.jpg
+assets-catalog/**/*.jpeg
+assets-catalog/**/*.webp
+assets-catalog/**/*.psd
+assets-catalog/**/*.mtl

@@ -13,4 +13,6 @@ docs/
 skills/
 okf/
 supabase/
+assets-catalog/
+scripts/
 *.log

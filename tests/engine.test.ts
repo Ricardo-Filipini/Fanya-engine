@@ -761,3 +761,106 @@ describe('V2 Fast-Path Reuse, Giant Robot, Kitbash & MOBA Aim Shapes', () => {
   });
 });
 
+describe('V2 OpenRouter Free Stack, PT-BR Retargeter & ExternalCatalogLoader', () => {
+  it('uses Dec-2026 free OpenRouter models by default', async () => {
+    const { OpenRouterClient, DEFAULT_FREE_OPENROUTER_MODELS } = await import(
+      '../src/ai/providers/OpenRouterClient'
+    );
+    const client = new OpenRouterClient({ apiKey: '' });
+    const cfg = client.getConfig();
+    expect(cfg.orchestratorModel).toBe('z-ai/glm-5.3:free');
+    expect(cfg.fastModel).toBe('nvidia/nemotron-3.5-lightning:free');
+    expect(cfg.visionModel).toBe('nvidia/nemotron-3.5-super-vl:free');
+    expect(cfg.validatorModel).toBe('recursive/flint-v1.1:free');
+    expect(DEFAULT_FREE_OPENROUTER_MODELS.orchestratorModel).toBe('z-ai/glm-5.3:free');
+  });
+
+  it('scores PT-BR clips and Gobkit lowercase clips while penalizing agachado/crouch', async () => {
+    const THREE = await import('three');
+    const { scoreAndMapAnimations } = await import('../src/assets/AnimationRetargeter');
+
+    const mkClip = (name: string) =>
+      new THREE.AnimationClip(name, 1, [new THREE.NumberKeyframeTrack('root.scale', [0, 1], [1, 1])]);
+
+    const ptbrMapped = scoreAndMapAnimations([
+      mkClip('agachado_idle'),
+      mkClip('parado'),
+      mkClip('andar'),
+      mkClip('correr'),
+      mkClip('pular'),
+      mkClip('atacar'),
+      mkClip('morrer'),
+      mkClip('sentado'),
+    ]);
+    expect(ptbrMapped.idle).toBe('parado');
+    expect(ptbrMapped.walk).toBe('andar');
+    expect(ptbrMapped.run).toBe('correr');
+    expect(ptbrMapped.jump).toBe('pular');
+    expect(ptbrMapped.primary_attack).toBe('atacar');
+    expect(ptbrMapped.death).toBe('morrer');
+    expect(ptbrMapped.mounted_ride).toBe('sentado');
+
+    const gobkitMapped = scoreAndMapAnimations([mkClip('idle'), mkClip('walk'), mkClip('dead')]);
+    expect(gobkitMapped.idle).toBe('idle');
+    expect(gobkitMapped.walk).toBe('walk');
+    expect(gobkitMapped.death).toBe('dead');
+  });
+
+  it('converts external assets-catalog v2 manifest with CC-BY-4.0 attribution and QAL-1.0 guard', async () => {
+    const { convertExternalManifestToBlueprints, ExternalCatalogManifestSchema } = await import(
+      '../src/assets/ExternalCatalogLoader'
+    );
+    const parsed = ExternalCatalogManifestSchema.parse({
+      schemaVersion: '2.0.0',
+      entries: [
+        {
+          id: 'ext_atlas_01',
+          name: 'Atlas Mech 01',
+          packId: 'atlas-09',
+          category: 'mech',
+          glbUrl: '/assets/catalog/sci-fi/atlas-09/atlas_01.glb',
+          license: 'CC0',
+        },
+        {
+          id: 'ext_scitizia_car',
+          name: 'Sedan Frota',
+          packId: 'scitizia-frota-64',
+          category: 'vehicle',
+          glbUrl: '/assets/catalog/vehicles/scitizia-frota-64/sedan.glb',
+          license: 'CC0',
+        },
+        {
+          id: 'ext_vinish_ninja',
+          name: 'Ninja Vinish',
+          packId: 'vinish-dev',
+          category: 'character',
+          glbUrl: '/assets/catalog/characters/vinish-dev/ninja.glb',
+          license: 'CC-BY-4.0',
+          attribution: 'Vinish.Dev (CC-BY-4.0)',
+        },
+        {
+          id: 'ext_quat_elf',
+          name: 'Elfo Fantasy Race',
+          packId: 'quaternius-fantasy-races',
+          category: 'character',
+          glbUrl: '/assets/catalog/characters/quaternius-fantasy-races/elf.glb',
+          license: 'QAL-1.0',
+        },
+      ],
+    });
+
+    const publicBps = convertExternalManifestToBlueprints(parsed, { includeNonRedistributable: false });
+    expect(publicBps.map((b) => b.id)).toEqual(['ext_atlas_01', 'ext_scitizia_car', 'ext_vinish_ninja']);
+    expect(publicBps.find((b) => b.id === 'ext_atlas_01')?.payload.vehicleClass).toBe('mech');
+    expect(publicBps.find((b) => b.id === 'ext_scitizia_car')?.payload.vehicleClass).toBe('car');
+    const vinish = publicBps.find((b) => b.id === 'ext_vinish_ninja')!;
+    expect(vinish.license).toBe('CC-BY');
+    expect(vinish.description).toContain('Vinish.Dev (CC-BY-4.0)');
+
+    const localBps = convertExternalManifestToBlueprints(parsed, { includeNonRedistributable: true });
+    expect(localBps.map((b) => b.id)).toContain('ext_quat_elf');
+    const elf = localBps.find((b) => b.id === 'ext_quat_elf')!;
+    expect(elf.license).toBe('PROPRIETARY');
+    expect(elf.visibility).toBe('private');
+  });
+});

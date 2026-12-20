@@ -78,30 +78,32 @@ interface MatchRule {
 const SCORE_RULES: MatchRule[] = [
   {
     state: 'idle',
-    exact: ['idle', 'unarmed_idle', '2h_melee_idle', 'characterarmature|idle'],
+    exact: ['idle', 'unarmed_idle', '2h_melee_idle', 'characterarmature|idle', 'parado'],
     positive: [
       [/^idle$/i, 120],
       [/\bidle\b/i, 70],
+      [/\bparado\b|repouso/i, 70],
       [/unarmed[._-]?idle/i, 62],
       [/stand|breath|rest/i, 35],
     ],
     negative: [
-      [/crouch|sneak|prone|crawl|lie/i, -120],
+      [/agach|crouch|sneak|prone|crawl|lie/i, -120],
       [/\bsit\b|chair|bench/i, -90],
       [/jump|death|die|attack|hit|walk|run/i, -85],
     ],
   },
   {
     state: 'walk',
-    exact: ['walking_a', 'walk', 'walking_b'],
+    exact: ['walking_a', 'walk', 'walking_b', 'andar', 'caminhar'],
     positive: [
       [/walking[._-]?a/i, 120],
       [/^walk$/i, 115],
       [/walk/i, 70],
+      [/\bandar\b|caminh/i, 70],
       [/march|trot/i, 40],
     ],
     negative: [
-      [/crouch|sneak|prone|crawl|lie/i, -120],
+      [/agach|crouch|sneak|prone|crawl|lie/i, -120],
       [/\bsit\b|chair/i, -90],
       [/backward|strafe|side/i, -40],
       [/run|sprint|jump/i, -65],
@@ -109,14 +111,15 @@ const SCORE_RULES: MatchRule[] = [
   },
   {
     state: 'run',
-    exact: ['running_a', 'run', 'running_b'],
+    exact: ['running_a', 'run', 'running_b', 'correr'],
     positive: [
       [/running[._-]?a/i, 120],
       [/^run$/i, 115],
       [/run|sprint|jog/i, 72],
+      [/\bcorrer\b|corrida/i, 72],
     ],
     negative: [
-      [/crouch|sneak|prone|crawl|lie/i, -120],
+      [/agach|crouch|sneak|prone|crawl|lie/i, -120],
       [/\bsit\b|chair/i, -90],
       [/strafe|backward|side/i, -40],
       [/jump|death/i, -60],
@@ -124,25 +127,27 @@ const SCORE_RULES: MatchRule[] = [
   },
   {
     state: 'jump',
-    exact: ['jump_full_short', 'jump', 'jump_start'],
+    exact: ['jump_full_short', 'jump', 'jump_start', 'pular', 'saltar'],
     positive: [
       [/jump[._-]?full[._-]?short/i, 125],
       [/^jump$/i, 110],
       [/jump[._-]?start/i, 85],
       [/jump|leap|hop/i, 68],
+      [/\bpular\b|\bsaltar\b|pulo|salto/i, 68],
     ],
     negative: [
       [/land|idle|pose/i, -30],
-      [/crouch|sit/i, -80],
+      [/agach|crouch|sit/i, -80],
     ],
   },
   {
     state: 'primary_attack',
-    exact: ['1h_melee_attack_slice_diagonal', '1h_melee_attack_chop', 'sword_slash', 'attack'],
+    exact: ['1h_melee_attack_slice_diagonal', '1h_melee_attack_chop', 'sword_slash', 'attack', 'atacar', 'golpe'],
     positive: [
       [/1h[._-]?melee[._-]?attack[._-]?slice[._-]?diagonal/i, 130],
       [/1h[._-]?melee[._-]?attack/i, 95],
       [/slash|slice|chop|punch_a|attack/i, 68],
+      [/atacar|golpe|soco|corte/i, 65],
       [/strike|swing|stab|kick/i, 50],
     ],
     negative: [
@@ -157,6 +162,7 @@ const SCORE_RULES: MatchRule[] = [
       [/2h[._-]?melee[._-]?attack[._-]?chop/i, 130],
       [/2h[._-]?melee[._-]?attack/i, 100],
       [/heavy|smash|slam|spin/i, 78],
+      [/golpe[._-]?pesado|ataque[._-]?forte/i, 75],
       [/attack/i, 40],
     ],
     negative: [
@@ -171,6 +177,7 @@ const SCORE_RULES: MatchRule[] = [
       [/1h[._-]?ranged[._-]?shoot/i, 120],
       [/2h[._-]?ranged[._-]?shoot/i, 110],
       [/shoot|bow|ranged|fire|aim/i, 72],
+      [/atirar|disparar|arco/i, 70],
     ],
     negative: [
       [/spell|melee|death|hit/i, -65],
@@ -183,6 +190,7 @@ const SCORE_RULES: MatchRule[] = [
       [/spellcast[._-]?shoot/i, 135],
       [/spellcast[._-]?raise/i, 100],
       [/spell|cast|magic|channel/i, 75],
+      [/magia|conjurar|feitico/i, 72],
     ],
     negative: [
       [/death|hit|walk|run/i, -70],
@@ -194,6 +202,7 @@ const SCORE_RULES: MatchRule[] = [
     positive: [
       [/dodge[._-]?forward/i, 135],
       [/dodge|dash|roll|evade/i, 85],
+      [/esquiva|rolar|desviar/i, 80],
     ],
     negative: [
       [/backward|left|right/i, -35],
@@ -207,6 +216,7 @@ const SCORE_RULES: MatchRule[] = [
       [/hit[._-]?a/i, 125],
       [/hit[._-]?b/i, 105],
       [/hit|hurt|damage|stagger/i, 75],
+      [/\bdano\b|acerto|atingido/i, 72],
     ],
     negative: [
       [/block/i, -45],
@@ -215,11 +225,12 @@ const SCORE_RULES: MatchRule[] = [
   },
   {
     state: 'death',
-    exact: ['death_a', 'death', 'death_b'],
+    exact: ['death_a', 'death', 'death_b', 'morrer', 'morto'],
     positive: [
       [/death[._-]?a$/i, 130],
       [/^death$/i, 120],
       [/death|die|dead|fall/i, 72],
+      [/morrer|morte|morto/i, 72],
     ],
     negative: [
       [/_pose$/i, -55],
@@ -227,11 +238,12 @@ const SCORE_RULES: MatchRule[] = [
   },
   {
     state: 'mounted_ride',
-    exact: ['sit_chair_idle', 'sit_idle', 'ride'],
+    exact: ['sit_chair_idle', 'sit_idle', 'ride', 'sentado', 'montar'],
     positive: [
       [/sit[._-]?chair[._-]?idle/i, 130],
       [/ride|mount/i, 115],
       [/\bsit\b|seated/i, 85],
+      [/sentar|sentado|montar/i, 85],
     ],
     negative: [
       [/death|attack|run|walk|jump/i, -85],
@@ -239,11 +251,12 @@ const SCORE_RULES: MatchRule[] = [
   },
   {
     state: 'vehicle_pilot',
-    exact: ['sit_chair_idle', 'sit_idle', 'drive'],
+    exact: ['sit_chair_idle', 'sit_idle', 'drive', 'dirigir', 'pilotar'],
     positive: [
       [/sit[._-]?chair[._-]?idle/i, 130],
       [/drive|pilot|steer/i, 115],
       [/\bsit\b|seated/i, 85],
+      [/dirigir|pilotar|sentado/i, 85],
     ],
     negative: [
       [/death|attack|run|walk|jump/i, -85],
