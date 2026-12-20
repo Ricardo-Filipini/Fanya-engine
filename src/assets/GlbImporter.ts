@@ -88,6 +88,53 @@ interface CachedGlbTemplate {
 const glbTemplateCache = new Map<string, Promise<CachedGlbTemplate>>();
 const animLibCache = new Map<string, Promise<THREE.AnimationClip[]>>();
 
+function disposeTemplateTree(root: THREE.Object3D): void {
+  const disposedTextures = new Set<THREE.Texture>();
+  const texKeys = [
+    'map',
+    'normalMap',
+    'roughnessMap',
+    'metalnessMap',
+    'emissiveMap',
+    'aoMap',
+    'bumpMap',
+    'alphaMap',
+    'lightMap',
+  ] as const;
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      obj.geometry?.dispose();
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        const rec = m as unknown as Record<string, unknown>;
+        for (const keyName of texKeys) {
+          const tex = rec[keyName];
+          if (tex instanceof THREE.Texture && !disposedTextures.has(tex)) {
+            disposedTextures.add(tex);
+            tex.dispose();
+          }
+        }
+        m.dispose();
+      }
+    }
+  });
+}
+
+/** Clears cached GLB templates and animation libraries and disposes settled GPU resources. */
+export function clearGlbCaches(): void {
+  const pendingTemplates = Array.from(glbTemplateCache.values());
+  glbTemplateCache.clear();
+  animLibCache.clear();
+  for (const promise of pendingTemplates) {
+    void promise.then(
+      (tpl) => disposeTemplateTree(tpl.scene),
+      () => {
+        // Ignore rejected cache entries during teardown
+      },
+    );
+  }
+}
+
 function resolveCategoryHeight(categoryOrHeight?: GlbCategory | number): number {
   if (typeof categoryOrHeight === 'number' && Number.isFinite(categoryOrHeight)) {
     return Math.max(0.1, categoryOrHeight);

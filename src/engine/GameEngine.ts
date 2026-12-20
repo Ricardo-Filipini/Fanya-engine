@@ -12,7 +12,7 @@ import { AnimationSystem } from '../assets/AnimationSystem';
 import { retargetClipsToSkeleton } from '../assets/AnimationRetargeter';
 import { SHARED_HUMANOID_ANIM_LIBRARY } from '../assets/curatedCatalog';
 import { loadExternalCatalogManifest } from '../assets/ExternalCatalogLoader';
-import { GlbImporter, instantiateFromBuffer, loadAnimationLibrary, loadGlbFromUrl } from '../assets/GlbImporter';
+import { clearGlbCaches, GlbImporter, instantiateFromBuffer, loadAnimationLibrary, loadGlbFromUrl } from '../assets/GlbImporter';
 import {
   buildItemVisual,
   buildLootBeacon,
@@ -996,6 +996,7 @@ export class GameEngine {
       disposeObjectTree(entry.root, true);
     }
     this.glbRoots.clear();
+    clearGlbCaches();
     this.aimTelegraph.dispose();
     this.vfx.dispose();
     this.env.dispose();

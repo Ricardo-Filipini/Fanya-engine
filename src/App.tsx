@@ -419,6 +419,30 @@ export function App() {
       if (cancelled || engineRef.current !== engine) return;
       syncEngineData(engine);
       setProactiveSuggestion(engine.orchestrator.generateProactiveSuggestion(engine.getHudState().activeWorldId));
+
+      // Support shareable ?room=<id>&play=1 links
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        const roomParam = params.get('room')?.trim();
+        const playParam = params.get('play');
+        if (playParam === '1') {
+          engine.setMode('play');
+          setHud(engine.getHudState());
+        }
+        if (roomParam && /^[a-zA-Z0-9_-]{2,48}$/.test(roomParam)) {
+          void engine.multiplayer.joinRoom(roomParam, { displayName: 'Criador' }).then((res) => {
+            if (cancelled || engineRef.current !== engine) return;
+            setMpRoomId(res.roomId);
+            setMpTransport(res.transport);
+            setMpPeers([...engine.multiplayer.getPeers()]);
+            pushToast({
+              id: `room_${Date.now()}`,
+              level: 'info',
+              title: `Sala compartilhada conectada: ${roomParam}`,
+            });
+          });
+        }
+      }
     });
 
     // Throttled 150ms HUD snapshot & SignalBus feed sync (keeps 60 FPS loop untouched)
@@ -1064,6 +1088,12 @@ export function App() {
         openRouterConfig={orConfig}
         openRouterActiveMode={openRouterActiveMode}
         onSaveOpenRouter={handleSaveOpenRouter}
+        onTestOpenRouter={async () => {
+          if (!engineRef.current) {
+            return { ok: false, mode: 'local', message: 'Engine ainda inicializando.' };
+          }
+          return engineRef.current.openRouter.testConnection();
+        }}
         onClearAiCache={() => engineRef.current?.openRouter.clearCache()}
         supabaseUrl={supaUrl}
         supabaseKey={supaKey}

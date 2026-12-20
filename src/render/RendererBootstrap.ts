@@ -131,9 +131,9 @@ export class RendererBootstrap {
       const renderPass = new RenderPass(dummyScene, dummyCam);
       const bloomPass = new UnrealBloomPass(
         new THREE.Vector2(Math.max(1, Math.floor(width)), Math.max(1, Math.floor(height))),
-        0.36,
-        0.45,
-        0.86,
+        0.26,
+        0.38,
+        0.94,
       );
       const outputPass = new OutputPass();
 

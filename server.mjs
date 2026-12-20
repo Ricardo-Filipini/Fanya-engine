@@ -62,6 +62,15 @@ const server = http.createServer((req, res) => {
     return sendText(res, 200, 'ok');
   }
 
+  if (pathname === '/api/health') {
+    return sendText(
+      res,
+      200,
+      JSON.stringify({ ok: true, service: 'fanya-engine-3d', version: '2.1.0' }),
+      'application/json; charset=utf-8',
+    );
+  }
+
   // Explicitly guard against raw path traversal patterns before normalize
   if (pathname.includes('..') || pathname.toLowerCase().includes('%2e%2e')) {
     return sendText(res, 403, 'Forbidden');

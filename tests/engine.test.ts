@@ -893,4 +893,52 @@ describe('V2 OpenRouter Free Stack, PT-BR Retargeter & ExternalCatalogLoader', (
       }).success,
     ).toBe(false);
   });
+
+  it('preserves CC-BY attribution metadata, builds armored Giant Robot head with low armor bloom, and clears GLB caches', async () => {
+    const THREE = await import('three');
+    const { convertExternalManifestToBlueprints, ExternalCatalogManifestSchema } = await import(
+      '../src/assets/ExternalCatalogLoader'
+    );
+    const { buildPlayerVisual } = await import('../src/assets/ProceduralBuilder');
+    const { clearGlbCaches } = await import('../src/assets/GlbImporter');
+
+    const manifest = ExternalCatalogManifestSchema.parse({
+      schemaVersion: '2.0.0',
+      entries: [
+        {
+          id: 'ext_ccby_attr',
+          name: 'Samurai CC-BY',
+          packId: 'vinish-dev',
+          category: 'character',
+          glbUrl: '/assets/catalog/characters/vinish-dev/samurai.glb',
+          license: 'CC-BY-4.0',
+          attribution: 'Vinish.Dev (CC-BY-4.0)',
+        },
+      ],
+    });
+    const bps = convertExternalManifestToBlueprints(manifest);
+    expect(bps[0]?.attribution).toBe('Vinish.Dev (CC-BY-4.0)');
+
+    const registry = new BlueprintRegistry();
+    registry.registerMany(buildSeedCatalog(), { asSeed: true });
+    const robotBp = registry.getPlayer('pl_giant_robot')!;
+    const visual = buildPlayerVisual(robotBp);
+    expect(visual.parts.head).toBeDefined();
+    expect(visual.parts.torso).toBeDefined();
+
+    // Verify primary armor material emissiveIntensity is capped to prevent white bloom washout
+    let primaryArmorEmissive: number | null = null;
+    visual.parts.torso.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && obj.material instanceof THREE.MeshStandardMaterial) {
+        if (obj.material.userData.colorSlot === 'albedo' && primaryArmorEmissive === null) {
+          primaryArmorEmissive = obj.material.emissiveIntensity;
+        }
+      }
+    });
+    expect(primaryArmorEmissive).not.toBeNull();
+    expect(primaryArmorEmissive!).toBeLessThanOrEqual(0.35);
+    visual.dispose();
+
+    expect(() => clearGlbCaches()).not.toThrow();
+  });
 });

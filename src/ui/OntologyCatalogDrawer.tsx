@@ -240,6 +240,12 @@ export function OntologyCatalogDrawer({
                       {bp.license === 'CC0' && (
                         <span className="chip chip-success mono">CC0</span>
                       )}
+                      {bp.license === 'CC-BY' && (
+                        <span className="chip chip-cyan mono">CC-BY</span>
+                      )}
+                      {bp.license === 'PROPRIETARY' && (
+                        <span className="chip chip-amber mono">Local</span>
+                      )}
                       {parentName && (
                         <span className="chip chip-amber">Fork de {parentName}</span>
                       )}
@@ -258,6 +264,11 @@ export function OntologyCatalogDrawer({
                     <div>
                       <h2 className="catalog-card-title">{bp.name}</h2>
                       <p className="catalog-card-desc">{bp.description}</p>
+                      {bp.attribution && (
+                        <p style={{ margin: '3px 0 0', fontSize: '0.67rem', color: 'var(--ink-muted)' }}>
+                          Crédito: {bp.attribution}
+                        </p>
+                      )}
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                       {bp.tags.slice(0, 4).map((t) => (

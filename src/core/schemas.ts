@@ -501,6 +501,7 @@ export const BlueprintEnvelopeSchema = z.object({
   ownerId: z.string().max(120).default('fanya-system'),
   visibility: z.enum(['public', 'private']).default('public'),
   license: z.enum(['CC0', 'CC-BY', 'PROPRIETARY', 'GENERATED']).default('GENERATED'),
+  attribution: z.string().max(240).optional(),
   thumbnailUrl: z
     .string()
     .max(500000)

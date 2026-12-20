@@ -1051,7 +1051,7 @@ input[type='range'].fanya-range:focus-visible {
 
 /* Possessed Player Card */
 .player-card {
-  width: 248px;
+  width: 256px;
   padding: 10px 12px;
   border-radius: var(--radius-md);
   display: flex;
@@ -2714,9 +2714,13 @@ dialog.fanya-dialog[open]:where(:not([data-closing]))::backdrop {
     position: fixed;
     top: calc(48px + var(--safe-top));
     left: calc(8px + var(--safe-left));
-    width: 210px;
+    width: 234px;
     padding: 6px 9px;
     gap: 5px;
+  }
+
+  .player-name {
+    font-size: 0.82rem;
   }
 
   .bottom-dock {

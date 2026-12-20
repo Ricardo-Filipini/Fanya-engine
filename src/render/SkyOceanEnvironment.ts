@@ -1007,11 +1007,12 @@ export class SkyOceanEnvironment {
         color: '#1e293b',
         map: getProceduralTextureSet('runes').map,
         emissive: new THREE.Color('#38bdf8'),
-        emissiveIntensity: 2.0,
+        emissiveIntensity: 0.85,
         roughness: 0.25,
         metalness: 0.6,
       }),
     );
+    runeMat.userData.baseEmissive = 0.85;
     this.runicMatList.push(runeMat);
 
     const plazaRing = new THREE.Mesh(this.track(new THREE.RingGeometry(8.5, 9.25, 48)), runeMat);
@@ -1117,10 +1118,11 @@ export class SkyOceanEnvironment {
       new THREE.MeshStandardMaterial({
         color: '#38bdf8',
         emissive: new THREE.Color('#0ea5e9'),
-        emissiveIntensity: 2.8,
+        emissiveIntensity: 1.2,
         roughness: 0.2,
       }),
     );
+    ringMat.userData.baseEmissive = 1.2;
     this.runicMatList.push(ringMat);
     const padRing = new THREE.Mesh(this.track(new THREE.TorusGeometry(6.8, 0.22, 10, 48)), ringMat);
     padRing.rotation.x = Math.PI * 0.5;
@@ -1203,16 +1205,18 @@ export class SkyOceanEnvironment {
       new THREE.MeshStandardMaterial({
         color: '#22d3ee',
         emissive: new THREE.Color('#06b6d4'),
-        emissiveIntensity: 3.1,
+        emissiveIntensity: 1.35,
       }),
     );
+    cyanMat.userData.baseEmissive = 1.35;
     const amberMat = this.track(
       new THREE.MeshStandardMaterial({
         color: '#fbbf24',
         emissive: new THREE.Color('#f59e0b'),
-        emissiveIntensity: 2.9,
+        emissiveIntensity: 1.35,
       }),
     );
+    amberMat.userData.baseEmissive = 1.35;
     const carbonMat = this.track(
       new THREE.MeshStandardMaterial({
         color: '#1e293b',
@@ -1351,10 +1355,11 @@ export class SkyOceanEnvironment {
       new THREE.MeshStandardMaterial({
         color: '#ff9d2e',
         emissive: new THREE.Color('#ff4500'),
-        emissiveIntensity: 3.4,
+        emissiveIntensity: 1.95,
         roughness: 0.3,
       }),
     );
+    lavaMat.userData.baseEmissive = 1.95;
     this.runicMatList.push(lavaMat);
     const caldera = new THREE.Mesh(this.track(new THREE.CircleGeometry(5.6, 20)), lavaMat);
     caldera.rotation.x = -Math.PI * 0.5;
@@ -1371,10 +1376,11 @@ export class SkyOceanEnvironment {
       new THREE.MeshStandardMaterial({
         color: '#22d3ee',
         emissive: new THREE.Color('#0ea5e9'),
-        emissiveIntensity: 2.8,
+        emissiveIntensity: 1.3,
         roughness: 0.2,
       }),
     );
+    mat.userData.baseEmissive = 1.3;
     this.runicMatList.push(mat);
     const gateGeo = this.track(new THREE.TorusGeometry(6.2, 0.34, 10, 40));
     const coords: Array<[number, number, number, number]> = [
@@ -1531,7 +1537,8 @@ export class SkyOceanEnvironment {
     // Pulse runic monoliths, neon arches, launchpad ring, volcanic glow
     const pulse = 0.85 + Math.sin(time * 2.8) * 0.25;
     for (const m of this.runicMatList) {
-      m.emissiveIntensity = Math.min(4.0, 2.2 * pulse);
+      const baseEmissive = (m.userData.baseEmissive as number | undefined) ?? 1.1;
+      m.emissiveIntensity = Math.min(2.8, baseEmissive * pulse);
     }
     if (this.launchpadRing) {
       this.launchpadRing.scale.setScalar(0.96 + Math.sin(time * 3.1) * 0.04);

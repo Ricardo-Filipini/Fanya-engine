@@ -52,12 +52,18 @@ function markColorSlot<T extends THREE.Material>(mat: T, slot: string): T {
 }
 
 function makeMaterialBundle(spec: PbrMaterialSpec) {
-  const primary = markColorSlot(createPbrMaterial(spec), 'albedo');
+  const primary = markColorSlot(
+    createPbrMaterial({
+      ...spec,
+      emissiveIntensity: Math.min(0.24, spec.emissiveIntensity * 0.12),
+    }),
+    'albedo',
+  );
   const secondary = markColorSlot(
     createPbrMaterial({
       ...spec,
       albedo: spec.secondaryColor,
-      emissiveIntensity: Math.min(0.45, spec.emissiveIntensity * 0.2),
+      emissiveIntensity: Math.min(0.22, spec.emissiveIntensity * 0.1),
       metalness: Math.max(0.08, spec.metalness * 0.55),
       roughness: Math.min(0.95, spec.roughness + 0.14),
     }),
@@ -68,7 +74,7 @@ function makeMaterialBundle(spec: PbrMaterialSpec) {
       ...spec,
       albedo: spec.accentColor,
       emissive: spec.accentColor,
-      emissiveIntensity: Math.max(0.4, Math.min(4.0, spec.emissiveIntensity * 0.85)),
+      emissiveIntensity: Math.min(0.85, Math.max(0.25, spec.emissiveIntensity * 0.35)),
       metalness: 0.72,
       roughness: 0.2,
     }),
@@ -79,7 +85,7 @@ function makeMaterialBundle(spec: PbrMaterialSpec) {
       ...spec,
       albedo: spec.emissive !== '#000000' ? spec.emissive : spec.accentColor,
       emissive: spec.emissive !== '#000000' ? spec.emissive : spec.accentColor,
-      emissiveIntensity: Math.max(1.4, Math.min(4.0, spec.emissiveIntensity > 0 ? spec.emissiveIntensity * 1.15 : 2.2)),
+      emissiveIntensity: Math.max(1.1, Math.min(2.6, spec.emissiveIntensity > 0 ? spec.emissiveIntensity * 0.95 : 1.7)),
       metalness: 0.2,
       roughness: 0.12,
       texturePreset: 'none',
@@ -657,49 +663,123 @@ function buildMech(
   mats: MaterialBundle,
 ): void {
   const pelvis = new THREE.Group();
-  pelvis.position.set(0, 1.05, 0);
+  pelvis.position.set(0, 1.12, 0);
   root.add(pelvis);
   parts.pelvis = pelvis;
-  addShadowMesh(pelvis, new THREE.BoxGeometry(0.8, 0.28, 0.55), mats.darkMetal);
+  // Armored waist block + hip hydraulic bar
+  addShadowMesh(pelvis, new THREE.BoxGeometry(0.82, 0.28, 0.58), mats.darkMetal);
+  addShadowMesh(pelvis, new THREE.BoxGeometry(0.32, 0.34, 0.62), mats.secondary).position.set(0, -0.05, 0.04);
+  const hipAxle = addShadowMesh(pelvis, new THREE.CylinderGeometry(0.11, 0.11, 0.98, 10), mats.darkMetal);
+  hipAxle.rotation.z = Math.PI * 0.5;
+  hipAxle.position.y = -0.06;
 
   for (const [side, key] of [
     [-1, 'leg_left'],
     [1, 'leg_right'],
   ] as const) {
     const leg = new THREE.Group();
-    leg.position.set(side * 0.36, 0, 0);
+    leg.position.set(side * 0.4, -0.02, 0);
     pelvis.add(leg);
     parts[key] = leg;
-    addShadowMesh(leg, new THREE.BoxGeometry(0.24, 0.54, 0.28), mats.primary).position.y = -0.28;
-    addShadowMesh(leg, new THREE.BoxGeometry(0.2, 0.52, 0.24), mats.secondary).position.set(0, -0.72, -0.06);
-    addShadowMesh(leg, new THREE.BoxGeometry(0.32, 0.14, 0.48), mats.darkMetal).position.set(0, -0.98, 0.08);
+    // Upper thigh armor + hydraulic side guard
+    addShadowMesh(leg, new THREE.BoxGeometry(0.28, 0.52, 0.34), mats.primary).position.set(0, -0.28, 0);
+    addShadowMesh(leg, new THREE.BoxGeometry(0.12, 0.36, 0.24), mats.accent).position.set(side * 0.14, -0.24, 0.04);
+    // Knee actuator + guard plate
+    const knee = addShadowMesh(leg, new THREE.CylinderGeometry(0.11, 0.11, 0.32, 10), mats.darkMetal);
+    knee.rotation.z = Math.PI * 0.5;
+    knee.position.set(0, -0.54, 0.04);
+    addShadowMesh(leg, new THREE.BoxGeometry(0.24, 0.18, 0.16), mats.accent).position.set(0, -0.52, 0.2);
+    // Angled armored shin
+    const shin = addShadowMesh(leg, new THREE.BoxGeometry(0.26, 0.54, 0.3), mats.secondary);
+    shin.position.set(0, -0.78, -0.04);
+    shin.rotation.x = 0.08;
+    // Twin stabilizer foot + heel spur
+    addShadowMesh(leg, new THREE.BoxGeometry(0.36, 0.14, 0.52), mats.darkMetal).position.set(0, -1.03, 0.08);
+    addShadowMesh(leg, new THREE.BoxGeometry(0.24, 0.1, 0.18), mats.primary).position.set(0, -1.0, 0.28);
+    addShadowMesh(leg, new THREE.BoxGeometry(0.18, 0.1, 0.2), mats.darkMetal).position.set(0, -1.03, -0.22);
   }
 
   const torso = new THREE.Group();
-  torso.position.set(0, 0.35, 0);
+  torso.position.set(0, 0.36, 0);
   pelvis.add(torso);
   parts.torso = torso;
-  addShadowMesh(torso, new THREE.BoxGeometry(1.12, 0.88, 0.86), mats.primary).position.y = 0.35;
-  addShadowMesh(torso, new THREE.BoxGeometry(0.62, 0.32, 0.22), mats.glass).position.set(0, 0.46, 0.4);
-  addShadowMesh(torso, new THREE.BoxGeometry(0.46, 0.08, 0.08), mats.emissive).position.set(0, 0.46, 0.52);
+
+  // Main chassis core + waist pistons
+  addShadowMesh(torso, new THREE.BoxGeometry(1.18, 0.86, 0.88), mats.primary).position.y = 0.36;
+  // Upper sloped breastplate & high protective collar
+  addShadowMesh(torso, new THREE.BoxGeometry(1.26, 0.38, 0.96), mats.secondary).position.set(0, 0.62, 0.04);
+  addShadowMesh(torso, new THREE.BoxGeometry(0.68, 0.16, 0.54), mats.darkMetal).position.set(0, 0.84, -0.04);
+  // Recessed cockpit canopy glass framed by dark metal
+  addShadowMesh(torso, new THREE.BoxGeometry(0.66, 0.3, 0.14), mats.darkMetal).position.set(0, 0.44, 0.41);
+  addShadowMesh(torso, new THREE.BoxGeometry(0.56, 0.22, 0.12), mats.glass).position.set(0, 0.44, 0.45);
+  // Circular chest arc reactor core + housing ring
+  const reactorRing = addShadowMesh(torso, new THREE.TorusGeometry(0.15, 0.036, 8, 18), mats.darkMetal);
+  reactorRing.position.set(0, 0.66, 0.52);
+  const reactorCore = addShadowMesh(torso, new THREE.CylinderGeometry(0.11, 0.11, 0.05, 16), mats.emissive);
+  reactorCore.rotation.x = Math.PI * 0.5;
+  reactorCore.position.set(0, 0.66, 0.53);
+
+  // Twin rear jump-thruster pack + exhaust nozzles
+  addShadowMesh(torso, new THREE.BoxGeometry(0.84, 0.64, 0.32), mats.secondary).position.set(0, 0.46, -0.52);
+  for (const side of [-1, 1] as const) {
+    const nozzle = addShadowMesh(torso, new THREE.CylinderGeometry(0.12, 0.17, 0.28, 10), mats.darkMetal);
+    nozzle.position.set(side * 0.3, 0.22, -0.62);
+    nozzle.rotation.x = 0.25;
+    const glowTip = addShadowMesh(torso, new THREE.CylinderGeometry(0.08, 0.11, 0.06, 10), mats.emissive);
+    glowTip.position.set(side * 0.3, 0.09, -0.65);
+    glowTip.rotation.x = 0.25;
+  }
+
+  // Distinct armored mecha head with glowing visor slit & comms antennae
+  const head = new THREE.Group();
+  head.position.set(0, 0.94, 0.06);
+  torso.add(head);
+  parts.head = head;
+  addShadowMesh(head, new THREE.BoxGeometry(0.46, 0.34, 0.42), mats.primary).position.y = 0.14;
+  addShadowMesh(head, new THREE.BoxGeometry(0.38, 0.1, 0.12), mats.emissive).position.set(0, 0.15, 0.19);
+  addShadowMesh(head, new THREE.BoxGeometry(0.5, 0.08, 0.3), mats.accent).position.set(0, 0.3, 0.08);
+  for (const side of [-1, 1] as const) {
+    const ant = addShadowMesh(head, new THREE.CylinderGeometry(0.018, 0.024, 0.34, 6), mats.darkMetal);
+    ant.position.set(side * 0.22, 0.36, -0.06);
+    ant.rotation.z = -side * 0.14;
+  }
+
+  // Shoulder plasma / missile pods flanking torso
+  for (const side of [-1, 1] as const) {
+    const pod = new THREE.Group();
+    pod.position.set(side * 0.56, 0.88, -0.08);
+    torso.add(pod);
+    addShadowMesh(pod, new THREE.BoxGeometry(0.28, 0.22, 0.36), mats.darkMetal);
+    addShadowMesh(pod, new THREE.BoxGeometry(0.08, 0.06, 0.06), mats.emissive).position.set(-0.06, 0.03, 0.18);
+    addShadowMesh(pod, new THREE.BoxGeometry(0.08, 0.06, 0.06), mats.emissive).position.set(0.06, 0.03, 0.18);
+  }
 
   sockets.pilot_socket = makeSocket(torso, 'pilot_socket', 0, 0.45, 0.15);
-  sockets.thruster_left = makeSocket(torso, 'thruster_left', -0.36, 0.4, -0.52);
-  sockets.thruster_right = makeSocket(torso, 'thruster_right', 0.36, 0.4, -0.52);
-  sockets.turret_top = makeSocket(torso, 'turret_top', 0, 0.9, 0);
+  sockets.thruster_left = makeSocket(torso, 'thruster_left', -0.32, 0.25, -0.64);
+  sockets.thruster_right = makeSocket(torso, 'thruster_right', 0.32, 0.25, -0.64);
+  sockets.turret_top = makeSocket(torso, 'turret_top', 0, 1.32, -0.04);
 
   for (const [side, key] of [
     [-1, 'arm_left'],
     [1, 'arm_right'],
   ] as const) {
     const arm = new THREE.Group();
-    arm.position.set(side * 0.72, 0.55, 0);
+    arm.position.set(side * 0.78, 0.58, 0);
     torso.add(arm);
     parts[key] = arm;
-    addShadowMesh(arm, new THREE.BoxGeometry(0.36, 0.36, 0.42), mats.accent).position.y = 0.12;
-    addShadowMesh(arm, new THREE.CylinderGeometry(0.11, 0.13, 0.72, 10), mats.darkMetal).position.set(0, -0.25, 0.12);
-    if (side === 1) sockets.hand_right_socket = makeSocket(arm, 'hand_right_socket', 0, -0.52, 0.25);
-    else sockets.hand_left_socket = makeSocket(arm, 'hand_left_socket', 0, -0.52, 0.25);
+    // Angled heavy shoulder pauldron
+    const pauldron = addShadowMesh(arm, new THREE.BoxGeometry(0.42, 0.36, 0.48), mats.accent);
+    pauldron.position.set(side * 0.04, 0.14, 0);
+    pauldron.rotation.z = -side * 0.16;
+    // Upper arm actuator
+    addShadowMesh(arm, new THREE.BoxGeometry(0.2, 0.34, 0.22), mats.secondary).position.set(side * 0.04, -0.14, 0.02);
+    // Forearm cannon gauntlet + twin darkMetal barrels
+    addShadowMesh(arm, new THREE.BoxGeometry(0.28, 0.38, 0.42), mats.primary).position.set(side * 0.04, -0.4, 0.14);
+    const barrel = addShadowMesh(arm, new THREE.CylinderGeometry(0.06, 0.075, 0.46, 10), mats.darkMetal);
+    barrel.rotation.x = Math.PI * 0.5;
+    barrel.position.set(side * 0.04, -0.42, 0.46);
+    if (side === 1) sockets.hand_right_socket = makeSocket(arm, 'hand_right_socket', 0.04, -0.42, 0.66);
+    else sockets.hand_left_socket = makeSocket(arm, 'hand_left_socket', -0.04, -0.42, 0.66);
   }
 }
 
@@ -1719,12 +1799,24 @@ function applySlotAwareMaterialUpdate(
   }
 
   const slot = (mat.userData.colorSlot as string | undefined) ?? 'albedo';
+  const clampedEmissive =
+    spec.emissiveIntensity === undefined
+      ? undefined
+      : slot === 'darkMetal'
+        ? 0
+        : slot === 'albedo'
+          ? Math.min(0.28, spec.emissiveIntensity * 0.15)
+          : slot === 'secondaryColor'
+            ? Math.min(0.22, spec.emissiveIntensity * 0.1)
+            : slot === 'accentColor'
+              ? Math.min(0.85, spec.emissiveIntensity * 0.4)
+              : Math.min(2.6, spec.emissiveIntensity);
   const filtered: Partial<PbrMaterialSpec> = {
     metalness: spec.metalness,
     roughness: spec.roughness,
     clearcoat: spec.clearcoat,
     fresnelRim: spec.fresnelRim,
-    emissiveIntensity: slot === 'darkMetal' ? 0 : spec.emissiveIntensity,
+    emissiveIntensity: clampedEmissive,
   };
   if (slot === 'albedo' && spec.albedo !== undefined) filtered.albedo = spec.albedo;
   else if (slot === 'secondaryColor' && spec.secondaryColor !== undefined) filtered.albedo = spec.secondaryColor;

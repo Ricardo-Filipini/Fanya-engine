@@ -319,6 +319,58 @@ export class OpenRouterClient {
     this.cache.clear();
   }
 
+  /** Tests active cloud AI route (BYOK or Edge Function) with a minimal uncached ping. */
+  async testConnection(): Promise<{ ok: boolean; mode: 'byok' | 'edge' | 'local'; model?: string; message: string }> {
+    const hasKey = Boolean(this.config.apiKey.trim());
+    const edgeUrl = this.config.edgeFunctionUrl?.trim();
+    const mode: 'byok' | 'edge' | 'local' = hasKey
+      ? 'byok'
+      : edgeUrl && isSafeEdgeFunctionUrl(edgeUrl)
+        ? 'edge'
+        : 'local';
+
+    if (mode === 'local') {
+      return {
+        ok: false,
+        mode: 'local',
+        message: 'Usando sintetizador local (nenhuma Edge Function ou API key configurada).',
+      };
+    }
+
+    const model = this.config.fastModel;
+    try {
+      await this.chatJson<{ ok?: boolean }>(
+        'fast',
+        'Respond strictly with JSON: {"ok":true}',
+        'ping',
+        undefined,
+        { bypassCache: true, maxTokens: 32, temperature: 0 },
+      );
+      return {
+        ok: true,
+        mode,
+        model,
+        message: `IA na nuvem conectada e respondendo (${model}).`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('MISSING_SERVER_KEY') || msg.includes('HTTP 503')) {
+        return {
+          ok: false,
+          mode,
+          model,
+          message: 'Servidor Supabase ativo, mas falta adicionar OPENROUTER_API_KEY em Supabase → Edge Function Secrets.',
+        };
+      }
+      return {
+        ok: false,
+        mode,
+        model,
+        message: msg.slice(0, 180),
+      };
+    }
+  }
+
   private resolveModel(role: OpenRouterRole): string {
     switch (role) {
       case 'orchestrator':

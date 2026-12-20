@@ -3,6 +3,7 @@ import {
   Cloud,
   Gamepad2,
   Keyboard,
+  Link2,
   LogIn,
   LogOut,
   Save,
@@ -14,6 +15,7 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   DEFAULT_FREE_OPENROUTER_MODELS,
@@ -42,6 +44,7 @@ export interface MultiplayerSettingsDialogProps {
   openRouterConfig: OpenRouterConfig;
   openRouterActiveMode: 'byok' | 'edge' | 'local';
   onSaveOpenRouter: (patch: Partial<OpenRouterConfig>) => Promise<void>;
+  onTestOpenRouter?: () => Promise<{ ok: boolean; mode: 'byok' | 'edge' | 'local'; model?: string; message: string }>;
   onClearAiCache: () => void;
 
   // Supabase & Graphics
@@ -103,6 +106,7 @@ export function MultiplayerSettingsDialog({
   openRouterConfig,
   openRouterActiveMode,
   onSaveOpenRouter,
+  onTestOpenRouter,
   onClearAiCache,
   supabaseUrl,
   supabaseKey,
@@ -141,6 +145,7 @@ export function MultiplayerSettingsDialog({
   const [supaUrlInput, setSupaUrlInput] = useState(supabaseUrl);
   const [supaKeyInput, setSupaKeyInput] = useState(supabaseKey);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [testingAi, setTestingAi] = useState(false);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const dialogRef = useNativeModalDialog(open, onClose);
@@ -336,6 +341,23 @@ export function MultiplayerSettingsDialog({
                 <Users size={14} aria-hidden="true" />
                 {roomId ? 'Trocar / Reconectar Sala' : 'Entrar na Sala'}
               </button>
+              <button
+                type="button"
+                className="btn btn-teal"
+                onClick={async () => {
+                  const targetRoom = (roomInput.trim() || roomId || 'vale-prime').slice(0, 48);
+                  const url = `${window.location.origin}/?room=${encodeURIComponent(targetRoom)}&play=1`;
+                  try {
+                    await navigator.clipboard.writeText(url);
+                    showTempFeedback(`Link da sala copiado: ?room=${targetRoom}`);
+                  } catch {
+                    showTempFeedback(`Compartilhe: ${url}`);
+                  }
+                }}
+              >
+                <Link2 size={14} aria-hidden="true" />
+                Copiar Link da Sala
+              </button>
               {roomId && (
                 <button
                   type="button"
@@ -527,6 +549,25 @@ export function MultiplayerSettingsDialog({
                 <Save size={14} aria-hidden="true" />
                 Salvar IA
               </button>
+              {onTestOpenRouter && (
+                <button
+                  type="button"
+                  className="btn btn-teal"
+                  disabled={testingAi}
+                  onClick={async () => {
+                    setTestingAi(true);
+                    try {
+                      const res = await onTestOpenRouter();
+                      showTempFeedback(res.message);
+                    } finally {
+                      setTestingAi(false);
+                    }
+                  }}
+                >
+                  <Zap size={14} aria-hidden="true" />
+                  {testingAi ? 'Testando...' : 'Testar IA'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn"
