@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { OpenRouterConfig } from './ai/providers/OpenRouterClient';
+import { DEFAULT_FREE_OPENROUTER_MODELS, type OpenRouterConfig } from './ai/providers/OpenRouterClient';
 import type { AuthUserSummary, SupabaseConnectionMode } from './backend/SupabaseService';
 import type {
   AbilityBlueprint,
@@ -40,10 +40,7 @@ import { TelemetryPanel } from './ui/TelemetryPanel';
 const DEFAULT_OR_CONFIG: OpenRouterConfig = {
   apiKey: '',
   edgeFunctionUrl: '',
-  orchestratorModel: 'anthropic/claude-sonnet-4.5',
-  fastModel: 'google/gemini-2.5-flash',
-  visionModel: 'google/gemini-2.5-flash',
-  validatorModel: 'openai/gpt-4o-mini',
+  ...DEFAULT_FREE_OPENROUTER_MODELS,
 };
 
 const INITIAL_HUD: EngineHudState = {
@@ -384,7 +381,11 @@ export function App() {
         }
 
         if (savedOr) {
-          const applied = engine.openRouter.configure(savedOr);
+          const patch: Partial<OpenRouterConfig> = { ...savedOr };
+          if (!patch.edgeFunctionUrl?.trim()) {
+            delete patch.edgeFunctionUrl;
+          }
+          const applied = engine.openRouter.configure(patch);
           setOrConfig(applied);
         } else {
           setOrConfig(engine.openRouter.getConfig());

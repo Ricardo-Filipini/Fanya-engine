@@ -25,10 +25,17 @@ const GUEST_RATE_LIMIT_MAX_REQUESTS = 10;
 const requestLog = new Map<string, number[]>();
 
 const DEFAULT_MODELS: Record<OpenRouterRole, string> = {
-  orchestrator: Deno.env.get('OPENROUTER_ORCHESTRATOR_MODEL') ?? 'google/gemini-2.5-flash',
-  fast: Deno.env.get('OPENROUTER_FAST_MODEL') ?? 'google/gemini-2.5-flash',
-  vision: Deno.env.get('OPENROUTER_VISION_MODEL') ?? 'google/gemini-2.5-flash',
-  validator: Deno.env.get('OPENROUTER_VALIDATOR_MODEL') ?? 'openai/gpt-4o-mini',
+  orchestrator: Deno.env.get('OPENROUTER_ORCHESTRATOR_MODEL') ?? 'z-ai/glm-5.3:free',
+  fast: Deno.env.get('OPENROUTER_FAST_MODEL') ?? 'nvidia/nemotron-3.5-lightning:free',
+  vision: Deno.env.get('OPENROUTER_VISION_MODEL') ?? 'nvidia/nemotron-3.5-super-vl:free',
+  validator: Deno.env.get('OPENROUTER_VALIDATOR_MODEL') ?? 'recursive/flint-v1.1:free',
+};
+
+const FALLBACK_MODELS: Record<OpenRouterRole, string[]> = {
+  orchestrator: ['nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free'],
+  fast: ['google/gemma-4-26b-a4b-it:free', 'liquid/lfm-3-1.7b:free'],
+  vision: ['google/gemma-4-31b-it:free'],
+  validator: ['google/gemma-4-31b-it:free', 'liquid/lfm-3-1.7b:free'],
 };
 
 const SAFE_MODEL_SLUG_RE = /^[a-z0-9_.-]+\/[a-z0-9_.:-]+$/i;
@@ -244,88 +251,119 @@ Deno.serve(async (req: Request): Promise<Response> => {
       ]
     : user;
 
-  const upstreamBody: Record<string, unknown> = {
-    model,
-    temperature,
-    max_tokens: maxTokens,
-    messages: [
-      { role: 'system', content: system },
-      { role: 'user', content: userContent },
-    ],
-  };
+  const candidateModels = [model, ...FALLBACK_MODELS[role].filter((m) => m !== model)].slice(0, 2);
+  let lastStatus = 502;
+  let lastMessage =
+    'Falha ao processar solicitação nos modelos de IA. Se usar modelos :free, verifique limite diário ou opt-in de privacidade no painel do OpenRouter.';
+  let lastUpstreamCode: number | string | undefined;
 
-  if (supportsJsonResponseFormat(model)) {
-    upstreamBody.response_format = { type: 'json_object' };
-  }
-
-  const upstreamController = new AbortController();
-  const timeout = setTimeout(() => upstreamController.abort(), 30_000);
-
-  try {
-    const upstream = await fetch(OPENROUTER_URL, {
-      method: 'POST',
-      signal: upstreamController.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${openRouterKey}`,
-        'HTTP-Referer': Deno.env.get('PUBLIC_SITE_URL') ?? 'https://fanya-engine-3d-719395546298.us-east1.run.app',
-        'X-Title': 'Fanya Engine 3D',
-      },
-      body: JSON.stringify(upstreamBody),
-    });
-
-    if (!upstream.ok) {
-      console.error('OpenRouter upstream failure', { status: upstream.status, model, role, authMode });
-      const sanitizedStatus = upstream.status === 429 ? 429 : 502;
-      const sanitizedMessage =
-        upstream.status === 429
-          ? 'Provedor de IA temporariamente saturado. Tente novamente.'
-          : 'Falha ao processar solicitação no provedor de IA.';
-      return jsonResponse({ error: sanitizedMessage, code: upstream.status }, sanitizedStatus, corsHeaders);
-    }
-
-    const upstreamJson = (await upstream.json()) as {
-      choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
-      usage?: Record<string, unknown>;
+  for (let attempt = 0; attempt < candidateModels.length; attempt++) {
+    const usedModel = candidateModels[attempt];
+    const upstreamBody: Record<string, unknown> = {
+      model: usedModel,
+      temperature,
+      max_tokens: maxTokens,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: userContent },
+      ],
     };
 
-    const rawContent = upstreamJson.choices?.[0]?.message?.content;
-    const content =
-      typeof rawContent === 'string'
-        ? rawContent
-        : Array.isArray(rawContent)
-          ? rawContent.map((part) => part.text ?? '').join('\n')
-          : '';
-
-    if (!content) {
-      return jsonResponse({ error: 'Provedor de IA retornou resposta vazia.' }, 502, corsHeaders);
+    if (supportsJsonResponseFormat(usedModel)) {
+      upstreamBody.response_format = { type: 'json_object' };
     }
 
-    return jsonResponse(
-      {
-        role,
-        model,
-        authMode,
-        content,
-        usage: upstreamJson.usage ?? null,
-      },
-      200,
-      corsHeaders,
-      {
-        'X-Fanya-Role': role,
-        'X-Fanya-Model': model,
-        'X-Fanya-Auth': authMode,
-      },
-    );
-  } catch (err) {
-    const isAbort = err instanceof Error && err.name === 'AbortError';
-    console.error('OpenRouter request exception', { isAbort, model, role, authMode });
-    return jsonResponse(
-      { error: isAbort ? 'Timeout ao chamar provedor de IA.' : 'Falha de conexão com o provedor de IA.' },
-      isAbort ? 504 : 502,
-      corsHeaders,
-    );
-  } finally {
-    clearTimeout(timeout);
+    const upstreamController = new AbortController();
+    const timeout = setTimeout(() => upstreamController.abort(), 22_000);
+
+    try {
+      const upstream = await fetch(OPENROUTER_URL, {
+        method: 'POST',
+        signal: upstreamController.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${openRouterKey}`,
+          'HTTP-Referer': Deno.env.get('PUBLIC_SITE_URL') ?? 'https://fanya-engine-3d-719395546298.us-east1.run.app',
+          'X-Title': 'Fanya Engine 3D',
+        },
+        body: JSON.stringify(upstreamBody),
+      });
+
+      if (!upstream.ok) {
+        console.error('OpenRouter upstream failure', { status: upstream.status, usedModel, role, authMode, attempt });
+        lastUpstreamCode = upstream.status;
+        lastStatus = upstream.status === 429 ? 429 : 502;
+        lastMessage =
+          upstream.status === 429
+            ? 'Limite temporário atingido nos modelos gratuitos OpenRouter. Aguarde ou verifique sua cota diária.'
+            : 'Provedor OpenRouter indisponível para o modelo solicitado. Em modelos :free, confira o opt-in de privacidade no painel OpenRouter.';
+
+        const retryable =
+          upstream.status === 404 ||
+          upstream.status === 429 ||
+          upstream.status === 502 ||
+          upstream.status === 503;
+        if (retryable && attempt + 1 < candidateModels.length) {
+          continue;
+        }
+        return jsonResponse({ error: lastMessage, code: upstream.status }, lastStatus, corsHeaders);
+      }
+
+      const upstreamJson = (await upstream.json()) as {
+        choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
+        usage?: Record<string, unknown>;
+      };
+
+      const rawContent = upstreamJson.choices?.[0]?.message?.content;
+      const content =
+        typeof rawContent === 'string'
+          ? rawContent
+          : Array.isArray(rawContent)
+            ? rawContent.map((part) => part.text ?? '').join('\n')
+            : '';
+
+      if (!content) {
+        console.error('OpenRouter empty content', { usedModel, role, authMode, attempt });
+        lastStatus = 502;
+        lastMessage = 'Provedor de IA retornou resposta vazia. Verifique o opt-in de privacidade de modelos :free no OpenRouter.';
+        if (attempt + 1 < candidateModels.length) {
+          continue;
+        }
+        return jsonResponse({ error: lastMessage }, 502, corsHeaders);
+      }
+
+      return jsonResponse(
+        {
+          role,
+          model: usedModel,
+          fallbackUsed: attempt > 0,
+          authMode,
+          content,
+          usage: upstreamJson.usage ?? null,
+        },
+        200,
+        corsHeaders,
+        {
+          'X-Fanya-Role': role,
+          'X-Fanya-Model': usedModel,
+          'X-Fanya-Auth': authMode,
+        },
+      );
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      console.error('OpenRouter request exception', { isAbort, usedModel, role, authMode, attempt });
+      lastStatus = isAbort ? 504 : 502;
+      lastMessage = isAbort
+        ? 'Timeout ao chamar provedor de IA (limite de 22s por tentativa).'
+        : 'Falha de conexão com o provedor OpenRouter. Em modelos :free, confira o opt-in de privacidade e limite diário.';
+      if (!isAbort && attempt + 1 < candidateModels.length) {
+        continue;
+      }
+      return jsonResponse({ error: lastMessage, code: lastUpstreamCode }, lastStatus, corsHeaders);
+    } finally {
+      clearTimeout(timeout);
+    }
   }
+
+  return jsonResponse({ error: lastMessage, code: lastUpstreamCode }, lastStatus, corsHeaders);
 });

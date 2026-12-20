@@ -15,7 +15,11 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { OPENROUTER_MODEL_PRESETS, type OpenRouterConfig } from '../ai/providers/OpenRouterClient';
+import {
+  DEFAULT_FREE_OPENROUTER_MODELS,
+  OPENROUTER_MODEL_PRESETS,
+  type OpenRouterConfig,
+} from '../ai/providers/OpenRouterClient';
 import type { AuthUserSummary, SupabaseConnectionMode } from '../backend/SupabaseService';
 import type { MultiplayerPeer } from '../core/schemas';
 import type { InputDeviceMode, InputPreference } from '../core/SignalBus';
@@ -395,7 +399,24 @@ export function MultiplayerSettingsDialog({
             </div>
 
             <section style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <h2 className="studio-section-title">Presets de Modelos (Free / Fast)</h2>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <h2 className="studio-section-title" style={{ margin: 0 }}>Presets de Modelos (Free / Fast)</h2>
+                <button
+                  type="button"
+                  className="btn btn-teal"
+                  style={{ minHeight: 36, padding: '4px 10px', fontSize: '0.74rem' }}
+                  onClick={() => {
+                    setOrchModel(DEFAULT_FREE_OPENROUTER_MODELS.orchestratorModel);
+                    setFastModel(DEFAULT_FREE_OPENROUTER_MODELS.fastModel);
+                    setVisionModel(DEFAULT_FREE_OPENROUTER_MODELS.visionModel);
+                    setValidatorModel(DEFAULT_FREE_OPENROUTER_MODELS.validatorModel);
+                    showTempFeedback('Stack Gratuito (Dez/2026) aplicado nos 4 papéis.');
+                  }}
+                >
+                  <Sparkles size={13} aria-hidden="true" />
+                  Aplicar Stack Gratuito (Dez/2026)
+                </button>
+              </div>
               <div className="studio-chip-grid">
                 {OPENROUTER_MODEL_PRESETS.map((preset) => (
                   <button
@@ -415,6 +436,9 @@ export function MultiplayerSettingsDialog({
                   </button>
                 ))}
               </div>
+              <p style={{ margin: '2px 0 0', fontSize: '0.7rem', color: 'var(--ink-muted)', lineHeight: 1.4 }}>
+                Modelos <span className="mono">:free</span> têm limite padrão de 50 req/dia (ou 1.000/dia com US$ 10 em créditos). Se algum provedor gratuito retornar erro, verifique a opção de privacidade no painel do OpenRouter.
+              </p>
             </section>
 
             <details className="md-details">
