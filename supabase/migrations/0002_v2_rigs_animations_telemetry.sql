@@ -155,7 +155,7 @@ drop policy if exists "telemetry_insert_auth" on public.telemetry_events;
 create policy "telemetry_insert_auth"
   on public.telemetry_events for insert
   to authenticated
-  with check (owner_id is null or (select auth.uid()) = owner_id);
+  with check ((select auth.uid()) = owner_id);
 
 drop policy if exists "telemetry_select_own" on public.telemetry_events;
 create policy "telemetry_select_own"
@@ -163,7 +163,8 @@ create policy "telemetry_select_own"
   to authenticated
   using ((select auth.uid()) = owner_id);
 
--- 5. Explicit grants
+-- 5. Least-privilege explicit grants (revoke defaults including TRUNCATE)
+revoke all on table public.rig_profiles, public.animation_libraries, public.telemetry_events from public, anon, authenticated;
 grant select on public.rig_profiles, public.animation_libraries to anon;
 grant insert on public.telemetry_events to anon;
 

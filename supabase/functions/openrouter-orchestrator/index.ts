@@ -38,7 +38,27 @@ const FALLBACK_MODELS: Record<OpenRouterRole, string[]> = {
   validator: ['google/gemma-4-31b-it:free', 'liquid/lfm-3-1.7b:free'],
 };
 
+const ALLOWED_MODELS = new Set<string>([
+  ...Object.values(DEFAULT_MODELS),
+  ...Object.values(FALLBACK_MODELS).flat(),
+]);
+const ALLOWED_PAID_MODELS = new Set<string>(
+  (Deno.env.get('ALLOWED_PAID_MODELS') ?? 'google/gemini-2.5-flash,openai/gpt-4o-mini')
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean),
+);
+const MAX_REQUEST_BODY_BYTES = 6_200_000;
+const MAX_RATE_BUCKETS = 1500;
+
 const SAFE_MODEL_SLUG_RE = /^[a-z0-9_.-]+\/[a-z0-9_.:-]+$/i;
+
+function isAllowedModel(slug: string, authMode: 'authenticated' | 'guest'): boolean {
+  if (!slug || slug.length > 120 || !SAFE_MODEL_SLUG_RE.test(slug)) return false;
+  if (ALLOWED_MODELS.has(slug) || slug.endsWith(':free')) return true;
+  if (authMode === 'authenticated' && ALLOWED_PAID_MODELS.has(slug)) return true;
+  return false;
+}
 
 function checkRateLimit(bucketKey: string, limit: number): { allowed: boolean; retryAfterSec: number } {
   const now = Date.now();
@@ -55,13 +75,22 @@ function checkRateLimit(bucketKey: string, limit: number): { allowed: boolean; r
   recent.push(now);
   requestLog.set(bucketKey, recent);
 
-  if (requestLog.size > 1500) {
+  if (requestLog.size > MAX_RATE_BUCKETS) {
     for (const [key, timestamps] of requestLog.entries()) {
       const kept = timestamps.filter((ts) => ts >= cutoff);
       if (kept.length === 0) {
         requestLog.delete(key);
       } else {
         requestLog.set(key, kept);
+      }
+    }
+    // Hard eviction cap if still over limit under flood
+    if (requestLog.size > MAX_RATE_BUCKETS) {
+      const excess = requestLog.size - MAX_RATE_BUCKETS;
+      let removed = 0;
+      for (const key of requestLog.keys()) {
+        requestLog.delete(key);
+        if (++removed >= excess) break;
       }
     }
   }
@@ -71,24 +100,24 @@ function checkRateLimit(bucketKey: string, limit: number): { allowed: boolean; r
 
 function buildCorsHeaders(req: Request): Record<string, string> {
   const configuredOrigin = Deno.env.get('ALLOWED_ORIGIN') ?? '*';
-  const requestOrigin = req.headers.get('Origin') ?? '*';
+  const requestOrigin = req.headers.get('Origin') ?? '';
   const isWildcard = configuredOrigin.trim() === '*';
-  const allowOrigin = isWildcard
-    ? '*'
-    : configuredOrigin
-          .split(',')
-          .map((o) => o.trim())
-          .includes(requestOrigin)
-      ? requestOrigin
-      : configuredOrigin.split(',')[0].trim();
+  const allowedList = configuredOrigin
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
 
   const headers: Record<string, string> = {
-    'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-fanya-guest',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
   };
 
-  if (!isWildcard) {
+  if (isWildcard) {
+    headers['Access-Control-Allow-Origin'] = '*';
+  } else if (requestOrigin && allowedList.includes(requestOrigin)) {
+    headers['Access-Control-Allow-Origin'] = requestOrigin;
+    headers['Vary'] = 'Origin';
+  } else {
     headers['Vary'] = 'Origin';
   }
 
@@ -124,10 +153,11 @@ function supportsJsonResponseFormat(model: string): boolean {
 }
 
 function getGuestClientKey(req: Request): string {
-  const forwarded = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
-  const realIp = req.headers.get('cf-connecting-ip')?.trim() ?? req.headers.get('x-real-ip')?.trim();
-  const guestTag = req.headers.get('x-fanya-guest')?.trim().slice(0, 48) ?? 'anon';
-  return `guest:${realIp ?? forwarded ?? 'unknown'}:${guestTag}`;
+  // Ignore client-controlled x-fanya-guest for rate limiting; rely strictly on proxy IP headers.
+  const cfIp = req.headers.get('cf-connecting-ip')?.trim();
+  const realIp = req.headers.get('x-real-ip')?.trim();
+  const xff = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  return `guest:${(cfIp || realIp || xff || 'unknown').slice(0, 64)}`;
 }
 
 Deno.serve(async (req: Request): Promise<Response> => {
@@ -139,6 +169,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   if (req.method !== 'POST') {
     return jsonResponse({ error: 'Method not allowed' }, 405, corsHeaders);
+  }
+
+  const contentLengthHeader = Number(req.headers.get('content-length') ?? '0');
+  if (Number.isFinite(contentLengthHeader) && contentLengthHeader > MAX_REQUEST_BODY_BYTES) {
+    return jsonResponse({ error: 'Payload excede o limite máximo permitido (6.2MB).' }, 413, corsHeaders);
   }
 
   const openRouterKey = Deno.env.get('OPENROUTER_API_KEY')?.trim();
@@ -158,7 +193,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     );
   }
 
-  // Optional JWT verification: signed-in users get higher quota, guests get strict per-IP/session quota.
+  // Optional JWT verification: signed-in users get higher quota, guests get strict per-IP quota.
   let rateKey = getGuestClientKey(req);
   let rateLimit = GUEST_RATE_LIMIT_MAX_REQUESTS;
   let authMode: 'authenticated' | 'guest' = 'guest';
@@ -191,7 +226,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   let payload: RequestPayload;
   try {
-    payload = (await req.json()) as RequestPayload;
+    const rawBody = await req.text();
+    if (rawBody.length > MAX_REQUEST_BODY_BYTES) {
+      return jsonResponse({ error: 'Payload excede o limite máximo permitido (6.2MB).' }, 413, corsHeaders);
+    }
+    payload = JSON.parse(rawBody) as RequestPayload;
   } catch {
     return jsonResponse({ error: 'Body JSON inválido.' }, 400, corsHeaders);
   }
@@ -217,10 +256,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const requestedModel = typeof payload.model === 'string' ? payload.model.trim() : '';
-  const model =
-    requestedModel && requestedModel.length <= 120 && SAFE_MODEL_SLUG_RE.test(requestedModel)
-      ? requestedModel
-      : DEFAULT_MODELS[role];
+  if (requestedModel && !isAllowedModel(requestedModel, authMode)) {
+    return jsonResponse(
+      { error: 'Modelo não permitido neste modo. Use os modelos gratuitos (:free) ou faça login para modelos pagos permitidos.' },
+      400,
+      corsHeaders,
+    );
+  }
+  const model = requestedModel || DEFAULT_MODELS[role];
 
   const temperature =
     typeof payload.temperature === 'number' && Number.isFinite(payload.temperature)

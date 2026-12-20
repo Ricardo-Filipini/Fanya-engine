@@ -1495,7 +1495,9 @@ function buildWeaponOrProp(
 function cloneGlbInstance(template: THREE.Object3D): THREE.Object3D {
   let hasSkinned = false;
   template.traverse((obj) => {
-    if (obj instanceof THREE.SkinnedMesh) hasSkinned = true;
+    if (obj instanceof THREE.SkinnedMesh || obj instanceof THREE.Bone || obj.type === 'Bone') {
+      hasSkinned = true;
+    }
   });
 
   const cloned = hasSkinned ? skeletonClone(template) : template.clone(true);
@@ -1749,7 +1751,7 @@ function finalizeBuiltAsset(
   hasExternalGlb = false,
   hasSkeleton = false,
 ): BuiltAsset {
-  const matRefs = [mats.primary, mats.secondary, mats.accent, mats.emissive, mats.darkMetal];
+  const matRefs = [mats.primary, mats.secondary, mats.accent, mats.emissive, mats.darkMetal, mats.glass];
   const clonedGlb = parts.custom_glb;
   const closedCockpit = Boolean(root.userData.closedCockpit);
 
@@ -1784,6 +1786,13 @@ function finalizeBuiltAsset(
         mixer.stopAllAction();
         mixer.uncacheRoot(clonedGlb ?? root);
       }
+      const disposedMats = new Set<THREE.Material>();
+      for (const m of matRefs) {
+        if (!disposedMats.has(m)) {
+          disposedMats.add(m);
+          m.dispose();
+        }
+      }
       root.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
           if (obj.geometry && !obj.geometry.userData.sharedGlb) {
@@ -1791,7 +1800,10 @@ function finalizeBuiltAsset(
           }
           const list = Array.isArray(obj.material) ? obj.material : [obj.material];
           for (const m of list) {
-            m.dispose();
+            if (!disposedMats.has(m)) {
+              disposedMats.add(m);
+              m.dispose();
+            }
           }
         }
       });

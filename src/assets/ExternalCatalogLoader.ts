@@ -80,12 +80,20 @@ export const PACK_NORMALIZATION_PROFILES: Record<string, PackNormalizationProfil
   },
 };
 
+const SAFE_GLB_URL_RE = /^(?:\/[a-zA-Z0-9._/%-]+|https:\/\/[^\s]+)$/;
+
 export const ExternalCatalogEntrySchema = z.object({
   id: z.string().min(1).max(120),
   name: z.string().min(1).max(120),
   packId: z.string().min(1).max(80),
   category: z.enum(['character', 'mount', 'vehicle', 'mech', 'weapon', 'prop', 'environment']),
-  glbUrl: z.string().min(1).max(500),
+  glbUrl: z
+    .string()
+    .min(1)
+    .max(500)
+    .refine((v) => SAFE_GLB_URL_RE.test(v) && !v.split('/').includes('..'), {
+      message: 'glbUrl deve ser caminho relativo seguro ou URL https:// sem ".."',
+    }),
   rigId: z.string().max(80).optional(),
   license: z.enum(['CC0', 'CC-BY-4.0', 'QAL-1.0']).default('CC0'),
   attribution: z.string().max(240).optional(),
@@ -118,10 +126,12 @@ export function resolvePackProfile(packIdOrPath: string): PackNormalizationProfi
  * Governance check: QAL-1.0 allows commercial use inside games, but forbids
  * public redistribution of raw asset files as a standalone pack.
  */
-export function isEntryRedistributable(entry: Pick<ExternalCatalogEntry, 'license' | 'packId'>): boolean {
+export function isEntryRedistributable(
+  entry: Pick<ExternalCatalogEntry, 'license' | 'packId' | 'sourceRelativePath'>,
+): boolean {
   if (entry.license === 'QAL-1.0') return false;
-  const profile = resolvePackProfile(entry.packId);
-  if (profile && profile.allowPublicRedistribution === false) return false;
+  const profile = resolvePackProfile(entry.packId) ?? resolvePackProfile(entry.sourceRelativePath ?? '');
+  if (profile && (profile.license === 'QAL-1.0' || profile.allowPublicRedistribution === false)) return false;
   return true;
 }
 
@@ -162,9 +172,22 @@ export function convertExternalManifestToBlueprints(
 
   for (const entry of manifest.entries) {
     const profile = resolvePackProfile(entry.packId) ?? resolvePackProfile(entry.sourceRelativePath ?? '');
-    const effectiveLicense: ExternalCatalogLicense = profile?.license ?? entry.license;
+    // Sticky restriction: never let a looser pack profile downgrade QAL-1.0 or CC-BY-4.0
+    const effectiveLicense: ExternalCatalogLicense =
+      entry.license === 'QAL-1.0' || profile?.license === 'QAL-1.0' || profile?.allowPublicRedistribution === false
+        ? 'QAL-1.0'
+        : entry.license === 'CC-BY-4.0' || profile?.license === 'CC-BY-4.0'
+          ? 'CC-BY-4.0'
+          : 'CC0';
 
-    if (!includeRestricted && !isEntryRedistributable({ license: effectiveLicense, packId: entry.packId })) {
+    if (
+      !includeRestricted &&
+      !isEntryRedistributable({
+        license: effectiveLicense,
+        packId: entry.packId,
+        sourceRelativePath: entry.sourceRelativePath,
+      })
+    ) {
       continue;
     }
 

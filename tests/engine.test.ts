@@ -862,5 +862,35 @@ describe('V2 OpenRouter Free Stack, PT-BR Retargeter & ExternalCatalogLoader', (
     const elf = localBps.find((b) => b.id === 'ext_quat_elf')!;
     expect(elf.license).toBe('PROPRIETARY');
     expect(elf.visibility).toBe('private');
+
+    // Sticky QAL-1.0 cannot be downgraded by a CC0 pack profile (e.g., atlas-09)
+    const downgradedAttempt = ExternalCatalogManifestSchema.parse({
+      schemaVersion: '2.0.0',
+      entries: [
+        {
+          id: 'ext_sticky_qal',
+          name: 'Restricted Asset',
+          packId: 'atlas-09',
+          category: 'mech',
+          glbUrl: '/assets/catalog/sci-fi/atlas-09/restricted.glb',
+          license: 'QAL-1.0',
+        },
+      ],
+    });
+    expect(convertExternalManifestToBlueprints(downgradedAttempt, { includeNonRedistributable: false })).toEqual([]);
+
+    // Unsafe glbUrl schemes and traversal segments are rejected
+    expect(
+      ExternalCatalogManifestSchema.safeParse({
+        schemaVersion: '2.0.0',
+        entries: [{ id: 'bad1', name: 'Bad', packId: 'x', category: 'prop', glbUrl: 'javascript:alert(1)' }],
+      }).success,
+    ).toBe(false);
+    expect(
+      ExternalCatalogManifestSchema.safeParse({
+        schemaVersion: '2.0.0',
+        entries: [{ id: 'bad2', name: 'Bad', packId: 'x', category: 'prop', glbUrl: '/assets/../secret.glb' }],
+      }).success,
+    ).toBe(false);
   });
 });

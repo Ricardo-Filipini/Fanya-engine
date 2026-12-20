@@ -541,7 +541,39 @@ export class GlbImporter {
 
       thumbnailUrl = renderer.captureThumbnail(thumbScene, cam, 320, 200);
 
-      // Dispose preview geometries, materials, and embedded textures created for thumbnail parse
+      const disposeTreeWithTextures = (target: THREE.Object3D) => {
+        const disposedTextures = new Set<THREE.Texture>();
+        const texKeys = [
+          'map',
+          'normalMap',
+          'roughnessMap',
+          'metalnessMap',
+          'emissiveMap',
+          'aoMap',
+          'bumpMap',
+          'alphaMap',
+          'lightMap',
+        ] as const;
+        target.traverse((obj) => {
+          if (obj instanceof THREE.Mesh) {
+            obj.geometry.dispose();
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            for (const m of mats) {
+              const rec = m as unknown as Record<string, unknown>;
+              for (const keyName of texKeys) {
+                const tex = rec[keyName];
+                if (tex instanceof THREE.Texture && !disposedTextures.has(tex)) {
+                  disposedTextures.add(tex);
+                  tex.dispose();
+                }
+              }
+              m.dispose();
+            }
+          }
+        });
+      };
+      disposeTreeWithTextures(thumbScene);
+    } else {
       const disposedTextures = new Set<THREE.Texture>();
       const texKeys = [
         'map',
@@ -554,7 +586,7 @@ export class GlbImporter {
         'alphaMap',
         'lightMap',
       ] as const;
-      thumbScene.traverse((obj) => {
+      root.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
           obj.geometry.dispose();
           const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
@@ -569,14 +601,6 @@ export class GlbImporter {
             }
             m.dispose();
           }
-        }
-      });
-    } else {
-      root.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose();
-          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-          for (const m of mats) m.dispose();
         }
       });
     }

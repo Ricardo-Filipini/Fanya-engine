@@ -868,7 +868,13 @@ export class GameEngine {
         this.registry.storeGlbBuffer(id, buffer);
         try {
           const inst = await instantiateFromBuffer(buffer);
-          if (!this.disposed) this.glbRoots.set(id, { root: inst.root, animations: inst.animations });
+          if (this.disposed) {
+            disposeObjectTree(inst.root, true);
+          } else {
+            const prev = this.glbRoots.get(id);
+            if (prev) disposeObjectTree(prev.root, true);
+            this.glbRoots.set(id, { root: inst.root, animations: inst.animations, hasSkeleton: inst.hasSkeleton });
+          }
         } catch {
           // Ignore corrupted cached GLB buffer
         }
@@ -1623,10 +1629,16 @@ export class GameEngine {
       hero.mount.ridingId = null;
       if (target?.mount) {
         target.mount.riderId = null;
-        if (target.controller) target.controller.mode = 'ai';
+        if (target.controller) {
+          target.controller.mode = target.kind === 'player' ? 'ai' : 'parked';
+        }
         hero.transform.x = target.transform.x + Math.cos(target.transform.rotY) * (target.radius + 1.4);
         hero.transform.z = target.transform.z - Math.sin(target.transform.rotY) * (target.radius + 1.4);
         hero.transform.y = target.transform.y + 0.5;
+      }
+      const heroVis = this.entityVisuals.get(hero.id);
+      if (heroVis?.asset?.root) {
+        heroVis.asset.root.visible = true;
       }
       this.sound.playMount();
       this.signalBus.emit('playerDismounted', { riderId: hero.id, targetId });
@@ -2385,15 +2397,21 @@ export class GameEngine {
 
       try {
         const inst = await instantiateFromBuffer(rawBuffer, category);
-        let animations = inst.animations;
-        if (inst.hasSkeleton && animations.length === 0 && this.sharedHumanoidClips.length > 0) {
-          animations = retargetClipsToSkeleton(this.sharedHumanoidClips, inst.root);
+        if (this.disposed) {
+          disposeObjectTree(inst.root, true);
+        } else {
+          let animations = inst.animations;
+          if (inst.hasSkeleton && animations.length === 0 && this.sharedHumanoidClips.length > 0) {
+            animations = retargetClipsToSkeleton(this.sharedHumanoidClips, inst.root);
+          }
+          const prev = this.glbRoots.get(report.blueprint.id);
+          if (prev) disposeObjectTree(prev.root, true);
+          this.glbRoots.set(report.blueprint.id, {
+            root: inst.root,
+            animations,
+            hasSkeleton: inst.hasSkeleton,
+          });
         }
-        this.glbRoots.set(report.blueprint.id, {
-          root: inst.root,
-          animations,
-          hasSkeleton: inst.hasSkeleton,
-        });
       } catch {
         // If re-parse fails, procedural fallback renders smoothly
       }
